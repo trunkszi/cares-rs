@@ -67,11 +67,14 @@ fn proactor_armed_timer_expires_a_blackholed_query() -> TestResult {
         Err(direct_err) => assert_eq!(direct_err.status(), Some(AresStatus::Timeout)),
         Ok(_) => return Err("caller-deadline resolve must time out".into()),
     }
+    // c-ares enforces MIN_TIMEOUT_MS (250 ms) regardless of a smaller timeout
+    // option, so keep the caller deadline well above that floor to let the
+    // armed ring timer expire and retire both queries cleanly.
     match driver.resolve(
         &mut proactor,
         "blackhole-resolve.test.",
         DnsRecordType::A,
-        Duration::from_millis(250),
+        Duration::from_secs(2),
     ) {
         Err(direct_err) => assert_eq!(direct_err.status(), Some(AresStatus::Timeout)),
         Ok(_) => return Err("blackholed resolve must time out".into()),
