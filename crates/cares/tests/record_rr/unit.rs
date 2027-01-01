@@ -142,3 +142,51 @@ fn unordered_service_parameters_are_rejected_on_write_and_read() -> Result<()> {
     }
     Ok(())
 }
+
+/// Regression: RFC 8659 empty-value CAA records must round-trip cleanly while unset
+/// CAA records and empty TLSA records stay rejected.
+#[test]
+fn rfc8659_empty_caa_value_round_trips() -> Result<()> {
+    let mut record = DnsRecord::builder()
+        .question("caa-empty.test", DnsRecordType::CAA, DnsClass::IN)
+        .build()?;
+    let unset = record.rr_add(
+        DnsSection::Answer,
+        "caa-empty.test",
+        DnsRecordType::CAA,
+        DnsClass::IN,
+        60,
+    )?;
+    assert!(unset.as_ref().as_caa().is_err());
+    record.rr_del(DnsSection::Answer, 0)?;
+
+    let empty_caa = CaaRecord {
+        critical: 0,
+        tag: "issue".into(),
+        value: Vec::new(),
+    };
+    record.add_record(
+        DnsSection::Answer,
+        "caa-empty.test",
+        DnsClass::IN,
+        60,
+        &empty_caa,
+    )?;
+    assert_eq!(record.rr(DnsSection::Answer, 0)?.as_caa()?, empty_caa);
+
+    #[cfg(not(feature = "stable"))]
+    {
+        let wire = record.write_wire()?;
+        let parsed = DnsRecord::parse_wire(&wire)?;
+        assert_eq!(parsed.rr(DnsSection::Answer, 0)?.as_caa()?, empty_caa);
+    }
+    #[cfg(feature = "stable")]
+    {
+        // c-ares v1.34.9 rejects zero-length CAA values during wire serialization.
+        assert_eq!(
+            record.write_wire().err().and_then(|e| e.status()),
+            Some(crate::error::AresStatus::FormErr)
+        );
+    }
+    Ok(())
+}

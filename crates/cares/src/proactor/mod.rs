@@ -352,10 +352,11 @@ impl Resolver {
         self.channel.timer_deadline()
     }
 
-    /// Replaces the readiness sink driven by the internal socket bridge.
+    /// Installs a secondary readiness observer while preserving internal proactor tracking.
     ///
     /// # Errors
-    /// Returns the channel-liveness error after the resolver is destroyed.
+    /// Returns [`AresError::CallbackPanicked`] when poisoned or the channel-liveness
+    /// error after the resolver is destroyed.
     pub fn install_readiness_sink(&mut self, sink: Rc<dyn ReadinessSink>) -> Result<()> {
         self.channel.install_readiness_sink(sink)
     }
@@ -516,6 +517,8 @@ impl Resolver {
     fn flush_to(&mut self, submit: &mut impl Submit) -> liburing::Result<()> {
         let result = if self.phase.is_shutdown() {
             self.stop_to(submit)
+        } else if self.phase == DriverPhase::Faulted {
+            Err(UringError::InvalidConfig("DNS driver is faulted"))
         } else {
             self.stage_to(submit)
         };
@@ -781,3 +784,6 @@ impl_submit!(SubmissionContext<'_>);
 fn proactor_error(context: &'static str, error: UringError) -> AresError {
     AresError::invalid_input(format!("{context}: {error}"))
 }
+
+#[cfg(test)]
+mod tests;

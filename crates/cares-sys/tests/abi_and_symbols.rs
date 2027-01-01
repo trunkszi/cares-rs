@@ -1,22 +1,81 @@
-use std::{ffi::CStr, ptr};
+use std::{
+    env,
+    ffi::CStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use cares_sys::*;
 
 #[path = "support/abi_values.rs"]
 mod abi_values;
 
-unsafe extern "C" {
-    fn cares_sys_abi_probe(index: usize) -> usize;
+static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+
+struct ProbeBinary(PathBuf);
+
+impl Drop for ProbeBinary {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.0));
+    }
 }
 
 #[test]
 fn layouts_and_constants_match_selected_c_headers() {
+    let probe_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/abi_probe.c");
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let probe_bin = ProbeBinary(exe_dir.join(format!(
+        "cares-sys-abi-probe-{}-{}",
+        std::process::id(),
+        NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
+    )));
+    let compiler = env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let mut build = Command::new(&compiler);
+    build
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg("-I")
+        .arg(env!("CARES_INCLUDE_DIR"));
+    if cfg!(cares_has_dnssec_rr_types) {
+        build.arg("-DCARES_HAS_DNSSEC_RR_TYPES");
+    }
+    let compiled = build
+        .arg(&probe_src)
+        .arg("-o")
+        .arg(&probe_bin.0)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run C compiler {compiler:?}: {error}"));
+    assert!(
+        compiled.status.success(),
+        "abi_probe.c failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let ran = Command::new(&probe_bin.0)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to execute ABI probe: {error}"));
+    assert!(
+        ran.status.success(),
+        "abi_probe exited with failure: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let actual: Vec<usize> = stdout
+        .lines()
+        .map(|line| {
+            line.trim()
+                .parse::<usize>()
+                .unwrap_or_else(|error| panic!("invalid probe integer {line:?}: {error}"))
+        })
+        .collect();
     let expected = abi_values::expected();
-    // SAFETY: The C probe has no pointer arguments and accepts every index.
-    assert_eq!(unsafe { cares_sys_abi_probe(usize::MAX) }, expected.len());
-    for (index, (label, value)) in expected.into_iter().enumerate() {
-        // SAFETY: Every index is within the C probe's static values array.
-        assert_eq!(unsafe { cares_sys_abi_probe(index) }, value, "{label}");
+    assert_eq!(actual.len(), expected.len());
+    for ((label, expected_value), actual_value) in expected.into_iter().zip(actual) {
+        assert_eq!(actual_value, expected_value, "{label}");
     }
 }
 

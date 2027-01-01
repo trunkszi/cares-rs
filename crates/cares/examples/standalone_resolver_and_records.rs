@@ -199,7 +199,7 @@ fn submit_typed(
     findings: &Findings,
     parse: fn(DnsRecordRef<'_>) -> Result<String, AresError>,
 ) -> Result<(), AresError> {
-    let record_type = DnsRecordType::try_from(slot.rr_type())?;
+    let record_type = DnsRecordType::from(slot.rr_type());
     let sink = Rc::clone(findings);
     resolver.submit_query(slot.qname(), record_type, move |_ctx, outcome| {
         let value = borrowed_record(&outcome).and_then(parse);
@@ -212,7 +212,7 @@ fn submit_typed(
 /// Queries the alias as `CNAME`, so c-ares returns the alias instead of chasing it,
 /// then issues the `A` question for the target through `ChannelCtx`.
 fn submit_cname_chain(resolver: &mut Resolver, findings: &Findings) -> Result<(), AresError> {
-    let record_type = DnsRecordType::try_from(Queries::AliasCname.rr_type())?;
+    let record_type = DnsRecordType::from(Queries::AliasCname.rr_type());
     let sink = Rc::clone(findings);
     resolver.submit_query(
         Queries::AliasCname.qname(),

@@ -121,7 +121,8 @@ fn main() -> BuildResult<()> {
     println!("cargo:rerun-if-env-changed=CARES_DIR");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=tests/abi_probe.c");
+    println!("cargo:rerun-if-changed=build/source_cache.rs");
+    println!("cargo:rustc-check-cfg=cfg(cares_has_dnssec_rr_types)");
     let target_os = env::var("CARGO_CFG_TARGET_OS")?;
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH")?;
     assert!(
@@ -138,12 +139,10 @@ fn main() -> BuildResult<()> {
     let install = build_static_library(&source);
     verify_threadless_configuration(&install)?;
     verify_modern_headers(&install, &out_dir)?;
-    cc::Build::new()
-        .file(manifest.join("tests/abi_probe.c"))
-        .include(install.join("include"))
-        .flag_if_supported("-std=c11")
-        .warnings_into_errors(true)
-        .try_compile("cares_sys_abi_probe")?;
+    let dns_header = fs::read_to_string(install.join("include/ares_dns_record.h"))?;
+    if dns_header.contains("ARES_REC_TYPE_DS") {
+        println!("cargo:rustc-cfg=cares_has_dnssec_rr_types");
+    }
     let lib_dir = install.join("lib");
     assert!(
         lib_dir.join("libcares.a").is_file(),

@@ -38,7 +38,7 @@ boundaries or guessing when a background task will release it.
 - **Threadless c-ares.** The native library is built with `CARES_THREADS=OFF` and `CARES_SHARED=OFF`; it contains no pthread mutexes, no event thread, and no `ARES_OPT_EVENT_THREAD`.
 - **Single-thread resolver.** `Resolver` is `!Send + !Sync`. Socket readiness, retry deadlines, and user callbacks all run on the thread that owns it.
 - **Unified `liburing::Proactor` completion driver.** `Resolver` stays in caller-owned state, implements `liburing::CompletionDispatcher` (`dispatch`), and exposes `Resolver::new`, `Resolver::from_system`, `flush`, `resolve`, `on_cqe`, `poll_completions`, `begin_shutdown`, and `shutdown_within`. DNS-specific `POLL_ADD` readiness and `TIMEOUT` handling stay inside `cares`; the ring holds no resolver or handler registry.
-- **Safe callback boundary.** `DnsRecordRef<'cb>` cannot escape its callback. `ChannelCtx<'cb>` exposes only re-entrant-safe operations, and panics are caught at the FFI boundary and poison the resolver instead of unwinding into C.
+- **Safe callback boundary.** `DnsRecordRef<'cb>` cannot escape its callback. `ChannelCtx<'cb>` exposes only re-entrant-safe operations; in unwinding builds (dev/test), panics are caught with `catch_unwind` at the FFI boundary and poison the resolver instead of unwinding into C, while release builds use `panic = "abort"` to abort directly without unwinding across FFI.
 
 Library initialization uses atomic first/last-reference transitions. Resolver handles
 remain confined to their owner thread; socket progress does not wait on global
@@ -153,8 +153,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 must retain the initialized channel on its owner thread, keep installed bridge
 state address-stable until destruction, and provide readable initialized event
 arrays. `Resolver` validates and owns these resources for safe application use.
-Native event-processing failures propagate through the completion driver, while
-caught callback panics retain their poison status. Exhausted query-slot
+Native event-processing failures propagate through the completion driver; in
+unwinding builds (dev/test), caught callback panics retain their poison status,
+while release builds (`panic = "abort"`) abort without unwinding across FFI.
+Exhausted query-slot
 generations are retired permanently so stale handles cannot cancel a later query
 after generation rollover.
 

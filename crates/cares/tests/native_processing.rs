@@ -17,10 +17,14 @@ static FAIL: AtomicBool = AtomicBool::new(false);
 static REJECTED: AtomicUsize = AtomicUsize::new(0);
 static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 static FAIL_AT: AtomicUsize = AtomicUsize::new(0);
+static FAIL_FROM: AtomicUsize = AtomicUsize::new(0);
 
 fn reject_allocation() -> bool {
     let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
-    FAIL.load(Ordering::Relaxed) || attempt == FAIL_AT.load(Ordering::Relaxed)
+    let fail_from = FAIL_FROM.load(Ordering::Relaxed);
+    FAIL.load(Ordering::Relaxed)
+        || attempt == FAIL_AT.load(Ordering::Relaxed)
+        || (fail_from != 0 && attempt >= fail_from)
 }
 
 unsafe extern "C" fn allocate(size: usize) -> *mut libc::c_void {
@@ -224,6 +228,117 @@ fn callback_panic_precedes_native_error() -> Result<(), Box<dyn Error>> {
     assert!(
         verified,
         "no native ENOMEM with callback delivery was exercised"
+    );
+    // SAFETY: Each scenario dropped its resolver, leaving only the isolated setup reference.
+    unsafe { cares_sys::ares_library_cleanup() };
+    Ok(())
+}
+
+/// Regression (B1): OOM injected across every allocation ordinal inside `submit_query`
+/// (including post-enqueue `ares_send_query` OOM where `ares_query_dnsrec` returns
+/// `ARES_ENOMEM` with `!completed` while the query stays linked in `channel->all_queries`)
+/// must never double-reclaim `arg` or trigger UAF during `Resolver::drop` (`ares_destroy`).
+#[test]
+fn oom_during_submit_never_double_reclaims_on_destroy() -> Result<(), Box<dyn Error>> {
+    if std::env::var_os("CARES_OOM_SUBMIT_CHILD").is_none() {
+        let result = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "oom_during_submit_never_double_reclaims_on_destroy",
+                "--nocapture",
+            ])
+            .env("CARES_OOM_SUBMIT_CHILD", "1")
+            .status()?;
+        assert!(result.success(), "isolated submit OOM scenario failed");
+        return Ok(());
+    }
+    // SAFETY: This isolated process has no initialized c-ares users; callbacks never unwind.
+    let initialized =
+        unsafe { cares_sys::ares_library_init_mem(0, Some(allocate), Some(release), Some(resize)) };
+    assert_eq!(initialized, 0);
+    let dns_id = SubsystemId::new(1).ok_or("subsystem")?;
+    let blackhole = UdpSocket::bind("127.0.0.1:0")?;
+    let server_csv = blackhole.local_addr()?.to_string();
+    let mut saw_sync_oom = false;
+    let mut saw_post_enqueue_oom = false;
+    struct DropFlag(Rc<Cell<usize>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    for offset in 1..=96 {
+        let mut resolver = Resolver::new(
+            dns_id,
+            ResolverOptions::builder()
+                .tries(1)
+                .query_cache_ttl(Duration::ZERO)
+                .build()?,
+            &server_csv,
+            4,
+        )?;
+        let callback_status: Rc<Cell<Option<AresStatus>>> = Rc::new(Cell::new(None));
+        let closure_drops: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let captured = Rc::clone(&callback_status);
+        let guard = DropFlag(Rc::clone(&closure_drops));
+        let rejected_before = REJECTED.load(Ordering::Relaxed);
+        // Sustained OOM (`FAIL_FROM`) causes both a post-enqueue failure inside
+        // `ares_send_query_int` and the subsequent `ares_append_endqueue` array
+        // allocation to fail, leaving `query` linked in `channel->all_queries`
+        // with `!completed` when `ares_query_dnsrec` returns `ARES_ENOMEM`.
+        FAIL_FROM.store(ATTEMPTS.load(Ordering::Relaxed) + offset, Ordering::Relaxed);
+        let submitted = resolver.submit_query(
+            "oom-submit.example.",
+            DnsRecordType::A,
+            move |_, outcome| {
+                let _keep = &guard;
+                captured.set(Some(outcome.status));
+            },
+        );
+        FAIL_FROM.store(0, Ordering::Relaxed);
+        let did_reject = REJECTED.load(Ordering::Relaxed) > rejected_before;
+        match submitted {
+            Err(error) => {
+                assert_eq!(error.status(), Some(AresStatus::OutOfMemory));
+                assert!(
+                    callback_status.get().is_none(),
+                    "failed post-enqueue submit must tombstone user callback"
+                );
+                assert_eq!(
+                    closure_drops.get(),
+                    1,
+                    "tombstone must drop user closure immediately"
+                );
+                saw_post_enqueue_oom = true;
+                // Drop runs `ares_destroy`, which calls `ares_finish_query` on the still-linked
+                // query; double-reclaiming `arg` in `dispatch()` would UAF/abort right here.
+                drop(resolver);
+                assert!(
+                    callback_status.get().is_none(),
+                    "tombstoned callback must remain suppressed through ares_destroy"
+                );
+                assert_eq!(closure_drops.get(), 1);
+            }
+            Ok(_) => {
+                if callback_status.get() == Some(AresStatus::OutOfMemory) {
+                    saw_sync_oom = true;
+                    assert_eq!(resolver.active_queries(), 0);
+                }
+                drop(resolver);
+                assert_eq!(closure_drops.get(), 1);
+            }
+        }
+        if !did_reject && offset > 64 {
+            break;
+        }
+    }
+    assert!(
+        saw_sync_oom,
+        "expected at least one pre-enqueue synchronous OOM callback"
+    );
+    assert!(
+        saw_post_enqueue_oom,
+        "expected at least one post-enqueue ares_send_query OOM return"
     );
     // SAFETY: Each scenario dropped its resolver, leaving only the isolated setup reference.
     unsafe { cares_sys::ares_library_cleanup() };
