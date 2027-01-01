@@ -1,0 +1,229 @@
+{
+  "proactor_fd_timer_chaos": {
+    "tools": {
+      "rustc-nightly": "^rustc 1\\.[0-9]+\\.[0-9]+-nightly\\b",
+      "cargo": "^cargo 1\\.[0-9]+\\.[0-9]+",
+      "io_uring-sqpoll": "^sqpoll_supported$",
+      "ip": "^ip utility, iproute2-"
+    },
+    "parameters": {
+      "min_blackhole_timeout_ms": 250,
+      "high_fd_count": {
+        "quick": 64,
+        "full": 256
+      },
+      "aba_cycles": {
+        "quick": 32,
+        "full": 128
+      },
+      "ring_queries": {
+        "quick": 32,
+        "full": 128
+      }
+    },
+    "cases": {
+      "proactor_fd_timer_chaos.ring_modes_event_and_sqpoll": {
+        "event_driven_queries": {
+          "quick": {
+            "min": 32
+          },
+          "full": {
+            "min": 128
+          }
+        },
+        "sqpoll_queries": {
+          "quick": {
+            "min": 32
+          },
+          "full": {
+            "min": 128
+          }
+        },
+        "sqpoll_wait_calls": 0,
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.fd_high_aba_and_quarantine": {
+        "high_fd_checked": {
+          "quick": {
+            "min": 64
+          },
+          "full": {
+            "min": 256
+          }
+        },
+        "aba_cycles_passed": {
+          "quick": {
+            "min": 32
+          },
+          "full": {
+            "min": 128
+          }
+        },
+        "emfile_rollback_passed": 1,
+        "forged_cqe_rejected": {
+          "min": 1
+        },
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.timer_reconcile_and_backpressure": {
+        "blackhole_timeout_ms": {
+          "min": 200
+        },
+        "tiny_ring_backpressure_passed": 1,
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.shared_proactor_and_reentrancy": {
+        "shared_resolvers_passed": 2,
+        "reentrant_submit_passed": {
+          "min": 1
+        },
+        "reentrant_drive_rejected": {
+          "min": 1
+        },
+        "panic_poison_isolated": {
+          "min": 2
+        },
+        "fd_delta": 0,
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "proactor_fd_timer_chaos.neg_fd_or_timer_leak_injected": {
+        "violation": "fd_or_timer_leak_detected",
+        "metrics": {
+          "caught": 1,
+          "fd_delta": {
+            "min": 1
+          }
+        }
+      },
+      "proactor_fd_timer_chaos.neg_stale_cqe_or_reentrant_drive_accepted": {
+        "violation": "stale_cqe_or_reentrant_drive_violation",
+        "metrics": {
+          "caught": 1
+        }
+      }
+    }
+  },
+  "fuzz_san_miri_oom": {
+    "tools": {
+      "rustc-nightly": "^rustc 1\\.[0-9]+\\.[0-9]+-nightly\\b",
+      "cargo": "^cargo 1\\.[0-9]+\\.[0-9]+",
+      "cargo-miri": "^miri [0-9]+\\.[0-9]+",
+      "cargo-fuzz": "^cargo-fuzz [0-9]+\\.[0-9]+",
+      "ip": "^ip utility, iproute2-"
+    },
+    "parameters": {
+      "fuzz_seconds": {
+        "quick": 8,
+        "full": 60
+      },
+      "rss_limit_mb": 1024,
+      "fuzz_targets": [
+        "fuzz_wire_parse_roundtrip",
+        "fuzz_query_table_decode",
+        "fuzz_hosts_and_options",
+        "fuzz_tcp_stream_framing",
+        "fuzz_state_machine_ops"
+      ],
+      "tsan_threads": 8,
+      "tsan_iters": {
+        "quick": 64,
+        "full": 256
+      },
+      "oom_sweep_limit": {
+        "quick": 96,
+        "full": 256
+      }
+    },
+    "cases": {
+      "fuzz_san_miri_oom.fuzz_wire_parse_roundtrip": {
+        "runs": {
+          "min": 100
+        },
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_query_table_decode": {
+        "runs": {
+          "min": 100
+        },
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_hosts_and_options": {
+        "runs": {
+          "min": 100
+        },
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_tcp_stream_framing": {
+        "runs": {
+          "min": 100
+        },
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_state_machine_ops": {
+        "runs": {
+          "min": 100
+        },
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.miri_sb_tb_pure_modules": {
+        "sb_tests_passed": {
+          "min": 10
+        },
+        "tb_tests_passed": {
+          "min": 10
+        },
+        "failures": 0
+      },
+      "fuzz_san_miri_oom.asan_lsan_ffi_suite": {
+        "checks_passed": {
+          "min": 5
+        },
+        "sanitizer_errors": 0
+      },
+      "fuzz_san_miri_oom.tsan_multithread_lifecycle": {
+        "threads": {
+          "min": 8
+        },
+        "cycles_completed": {
+          "quick": {
+            "min": 64
+          },
+          "full": {
+            "min": 256
+          }
+        },
+        "sanitizer_errors": 0
+      },
+      "fuzz_san_miri_oom.oom_alloc_fault_injection": {
+        "injection_points_tested": {
+          "quick": {
+            "min": 32
+          },
+          "full": {
+            "min": 64
+          }
+        },
+        "oom_errors_caught": {
+          "min": 1
+        },
+        "recovery_queries_passed": {
+          "min": 2
+        },
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "fuzz_san_miri_oom.neg_corrupted_rr_or_ub_injected": {
+        "violation": "corrupted_rr_or_ub_detected",
+        "metrics": {
+          "caught": 1
+        }
+      }
+    }
+  }
+}

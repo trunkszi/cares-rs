@@ -1,0 +1,133 @@
+{
+  "dns_wire_conformance": {
+    "tools": {
+      "rustc-nightly": "^rustc 1\\.[0-9]+\\.[0-9]+-nightly\\b",
+      "cargo": "^cargo 1\\.[0-9]+\\.[0-9]+",
+      "dnsmasq": "^Dnsmasq version 2\\.91\\b",
+      "docker": "^Docker version [0-9]+\\.[0-9]+",
+      "coredns-image": "^sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97$",
+      "ip": "^ip utility, iproute2-"
+    },
+    "parameters": {
+      "coredns_image": "coredns/coredns:1.12.0",
+      "coredns_digest": "sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97",
+      "dnsmasq_version": "2.91",
+      "corpus_file": "dns_golden_corpus.json",
+      "corpus_sha256": "89890358a37e5e6a7f86955ee9adf6bce69d4b7cd7240b89a7f88e591a79d8f5",
+      "query_timeout_ms": 2000
+    },
+    "cases": {
+      "dns_wire_conformance.golden_corpus_wire": {
+        "valid_passed": {
+          "min": 14
+        },
+        "malformed_rejected": {
+          "min": 3
+        },
+        "roundtrip_passed": {
+          "min": 14
+        },
+        "failures": 0
+      },
+      "dns_wire_conformance.live_dnsmasq_interop": {
+        "queries_passed": {
+          "min": 8
+        },
+        "ipv6_passed": {
+          "min": 1
+        },
+        "tcp_passed": {
+          "min": 1
+        },
+        "failures": 0
+      },
+      "dns_wire_conformance.live_coredns_interop": {
+        "queries_passed": {
+          "min": 10
+        },
+        "edns0_passed": {
+          "min": 1
+        },
+        "tc_fallback_passed": {
+          "min": 1
+        },
+        "stayopen_passed": {
+          "min": 1
+        },
+        "failures": 0
+      },
+      "dns_wire_conformance.adversarial_wire_and_tcp_framing": {
+        "cases_passed": {
+          "min": 9
+        },
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "dns_wire_conformance.neg_txid_or_qname_spoof_accepted": {
+        "violation": "spoof_response_accepted",
+        "metrics": {
+          "caught": 1
+        }
+      },
+      "dns_wire_conformance.neg_dnssec_mixed_or_truncated_ignored": {
+        "violation": "truncated_or_dnssec_mishandled",
+        "metrics": {
+          "caught": 1
+        }
+      }
+    }
+  },
+  "compile_abi_dualtrack": {
+    "tools": {
+      "rustc-nightly": "^rustc 1\\.[0-9]+\\.[0-9]+-nightly\\b",
+      "cargo": "^cargo 1\\.[0-9]+\\.[0-9]+",
+      "cargo-nextest": "^cargo-nextest [0-9]+\\.[0-9]+",
+      "cargo-deny": "^cargo-deny [0-9]+\\.[0-9]+",
+      "llvm-nm": "LLVM version 23\\.",
+      "ip": "^ip utility, iproute2-"
+    },
+    "parameters": {
+      "musl_target": "x86_64-unknown-linux-musl",
+      "tracks": [
+        "pre-release",
+        "stable"
+      ]
+    },
+    "cases": {
+      "compile_abi_dualtrack.static_threadless_audit": {
+        "threadsafety_false": 1,
+        "ares_config_threadless": 1,
+        "pthread_refs_in_libcares": 0,
+        "shared_libcares_deps": 0,
+        "abi_probe_symbols_in_release": 0,
+        "checks_passed": {
+          "min": 5
+        }
+      },
+      "compile_abi_dualtrack.dual_cares_track_abi": {
+        "tracks_passed": 2,
+        "svcb_ordering_verified": 2,
+        "failures": 0
+      },
+      "compile_abi_dualtrack.compile_contracts_and_hygiene": {
+        "compile_contracts_passed": 1,
+        "hygiene_check_passed": 1,
+        "failures": 0
+      },
+      "compile_abi_dualtrack.musl_static_and_deny_audit": {
+        "musl_check_passed": 1,
+        "deny_sources_licenses_passed": 1,
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "compile_abi_dualtrack.neg_threaded_cares_or_abi_escape": {
+        "violation": "threaded_cares_or_abi_escape",
+        "metrics": {
+          "caught": 1
+        }
+      }
+    }
+  }
+}
