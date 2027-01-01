@@ -129,6 +129,10 @@ pub(super) unsafe extern "C" fn asetsockopt(
         set_errno(libc::EINVAL);
         return -1;
     };
+    if !state.owns_active_socket(sock) {
+        set_errno(libc::EBADF);
+        return -1;
+    }
     let value: &[u8] = if val.is_null() {
         if val_size != 0 {
             set_errno(libc::EINVAL);
@@ -161,8 +165,12 @@ pub(super) unsafe extern "C" fn aconnect(
         set_errno(libc::EINVAL);
         return -1;
     };
+    if state.sink_failed.get() || state.closing.get() {
+        set_errno(libc::EBADF);
+        return -1;
+    }
     let socket_type = match state.sockets.borrow().get(&sock) {
-        Some(entry) => entry.socket_type,
+        Some(entry) => entry.socket_type & !SOCKET_TYPE_FLAGS,
         None => {
             set_errno(libc::EBADF);
             return -1;
@@ -198,14 +206,24 @@ pub(super) unsafe extern "C" fn arecvfrom(
     flags: c_int,
     address: *mut sockaddr,
     address_len: *mut ares_socklen_t,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> ares_ssize_t {
+    // SAFETY: c-ares passes the pointer registered by `install`, which refers to a live bridge for
+    // the duration of the channel.
+    let Some(state) = (unsafe { state_from_user_data(user_data) }) else {
+        set_errno(libc::EINVAL);
+        return -1;
+    };
+    if !state.owns_active_socket(sock) {
+        set_errno(libc::EBADF);
+        return -1;
+    }
     if address.is_null() != address_len.is_null() {
         set_errno(libc::EINVAL);
         return -1;
     }
     // SAFETY: c-ares supplies a writable buffer of `length` bytes and, when non-null, a writable
-    // source address of the size pointed to by `address_len`; `sock` was created by `asocket`.
+    // source address of the size pointed to by `address_len`; `sock` is owned by this bridge.
     unsafe { libc::recvfrom(sock, buffer, length, flags, address, address_len) }
 }
 #[inline]
@@ -220,9 +238,16 @@ pub(super) unsafe extern "C" fn asendto(
 ) -> ares_ssize_t {
     // SAFETY: c-ares passes the pointer registered by `install`, which refers to a live bridge for
     // the duration of the channel.
-    let state = unsafe { state_from_user_data(user_data) };
+    let Some(state) = (unsafe { state_from_user_data(user_data) }) else {
+        set_errno(libc::EINVAL);
+        return -1;
+    };
+    if !state.owns_active_socket(sock) {
+        set_errno(libc::EBADF);
+        return -1;
+    }
     let cached = if address.is_null() {
-        state.and_then(|state| state.cached_peer(sock))
+        state.cached_peer(sock)
     } else {
         None
     };
@@ -249,10 +274,20 @@ pub(super) unsafe extern "C" fn agetsockname(
     sock: ares_socket_t,
     address: *mut sockaddr,
     address_len: *mut ares_socklen_t,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> c_int {
-    // SAFETY: c-ares supplies a writable address buffer and its length; `sock` was created by
-    // `asocket`.
+    // SAFETY: c-ares passes the pointer registered by `install`, which refers to a live bridge for
+    // the duration of the channel.
+    let Some(state) = (unsafe { state_from_user_data(user_data) }) else {
+        set_errno(libc::EINVAL);
+        return -1;
+    };
+    if !state.owns_active_socket(sock) {
+        set_errno(libc::EBADF);
+        return -1;
+    }
+    // SAFETY: c-ares supplies a writable address buffer and its length; `sock` is owned by this
+    // bridge.
     unsafe { libc::getsockname(sock, address, address_len) }
 }
 #[inline]
@@ -261,10 +296,20 @@ pub(super) unsafe extern "C" fn abind(
     _flags: c_uint,
     address: *const sockaddr,
     address_len: socklen_t,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> c_int {
-    // SAFETY: c-ares supplies an address valid for `address_len` bytes; `sock` was created by
-    // `asocket`.
+    // SAFETY: c-ares passes the pointer registered by `install`, which refers to a live bridge for
+    // the duration of the channel.
+    let Some(state) = (unsafe { state_from_user_data(user_data) }) else {
+        set_errno(libc::EINVAL);
+        return -1;
+    };
+    if !state.owns_active_socket(sock) {
+        set_errno(libc::EBADF);
+        return -1;
+    }
+    // SAFETY: c-ares supplies an address valid for `address_len` bytes; `sock` is owned by this
+    // bridge.
     unsafe { libc::bind(sock, address, address_len) }
 }
 #[inline]
@@ -272,6 +317,10 @@ pub(super) unsafe extern "C" fn aif_nametoindex(
     ifname: *const c_char,
     _user_data: *mut c_void,
 ) -> c_uint {
+    if ifname.is_null() {
+        set_errno(libc::EINVAL);
+        return 0;
+    }
     // SAFETY: c-ares supplies a NUL-terminated interface name.
     unsafe { libc::if_nametoindex(ifname) }
 }

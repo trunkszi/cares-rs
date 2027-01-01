@@ -155,49 +155,165 @@ impl From<DnsClass> for u32 {
     }
 }
 
-dns_enum! {
-    /// Record types supported by the c-ares DNS record API.
-    DnsRecordType {
-        /// IPv4 address.
-        A = 1,
-        /// Authoritative name server.
-        NS = 2,
-        /// Canonical name.
-        CNAME = 5,
-        /// Start of authority.
-        SOA = 6,
-        /// Reverse-lookup pointer.
-        PTR = 12,
-        /// Host information.
-        HINFO = 13,
-        /// Mail exchange.
-        MX = 15,
-        /// Text strings.
-        TXT = 16,
-        /// Legacy signature record.
-        SIG = 24,
-        /// IPv6 address.
-        AAAA = 28,
-        /// Service location.
-        SRV = 33,
-        /// Naming authority pointer.
-        NAPTR = 35,
-        /// EDNS pseudo-record.
-        OPT = 41,
-        /// TLS certificate association.
-        TLSA = 52,
-        /// Service binding.
-        SVCB = 64,
-        /// HTTPS service binding.
-        HTTPS = 65,
-        /// Any record type in a question.
-        ANY = 255,
-        /// Uniform resource identifier.
-        URI = 256,
-        /// Certification authority authorization.
-        CAA = 257,
-        /// c-ares' generic representation for an unknown wire record type.
-        RawRr = 65536,
+/// Record type accepted by the c-ares DNS record API, retaining any wire or
+/// c-ares numeric type code so unknown and future RR types never fail decoding.
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub struct DnsRecordType(u32);
+
+impl DnsRecordType {
+    /// IPv4 address.
+    pub const A: Self = Self(1);
+    /// Authoritative name server.
+    pub const NS: Self = Self(2);
+    /// Canonical name.
+    pub const CNAME: Self = Self(5);
+    /// Start of authority.
+    pub const SOA: Self = Self(6);
+    /// Reverse-lookup pointer.
+    pub const PTR: Self = Self(12);
+    /// Host information.
+    pub const HINFO: Self = Self(13);
+    /// Mail exchange.
+    pub const MX: Self = Self(15);
+    /// Text strings.
+    pub const TXT: Self = Self(16);
+    /// Legacy signature record.
+    pub const SIG: Self = Self(24);
+    /// IPv6 address.
+    pub const AAAA: Self = Self(28);
+    /// Service location.
+    pub const SRV: Self = Self(33);
+    /// Naming authority pointer.
+    pub const NAPTR: Self = Self(35);
+    /// EDNS pseudo-record.
+    pub const OPT: Self = Self(41);
+    /// Delegation signer (RFC 4034).
+    pub const DS: Self = Self(43);
+    /// SSH public-key fingerprint (RFC 4255).
+    pub const SSHFP: Self = Self(44);
+    /// DNSSEC resource-record signature (RFC 4034).
+    pub const RRSIG: Self = Self(46);
+    /// DNSSEC next-secure record (RFC 4034).
+    pub const NSEC: Self = Self(47);
+    /// DNSSEC public key (RFC 4034).
+    pub const DNSKEY: Self = Self(48);
+    /// DNSSEC hashed next-secure record (RFC 5155).
+    pub const NSEC3: Self = Self(50);
+    /// DNSSEC NSEC3 parameters (RFC 5155).
+    pub const NSEC3PARAM: Self = Self(51);
+    /// TLS certificate association.
+    pub const TLSA: Self = Self(52);
+    /// Service binding.
+    pub const SVCB: Self = Self(64);
+    /// HTTPS service binding.
+    pub const HTTPS: Self = Self(65);
+    /// Any record type in a question.
+    pub const ANY: Self = Self(255);
+    /// Uniform resource identifier.
+    pub const URI: Self = Self(256);
+    /// Certification authority authorization.
+    pub const CAA: Self = Self(257);
+    /// c-ares' generic representation for an unknown wire record type.
+    #[allow(non_upper_case_globals)]
+    pub const RawRr: Self = Self(65536);
+
+    /// Creates a record type from its exact numeric wire or c-ares value.
+    ///
+    /// # Panics
+    /// This function does not panic.
+    #[hot_inline]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the numeric value accepted by the c-ares DNS API.
+    ///
+    /// # Panics
+    /// This function does not panic.
+    #[hot_inline]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+
+    /// Converts any numeric c-ares DNS record type without rejecting unknown values.
+    ///
+    /// # Panics
+    /// This function does not panic.
+    #[hot_inline]
+    pub const fn from_raw(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for DnsRecordType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match *self {
+            Self::A => "A",
+            Self::NS => "NS",
+            Self::CNAME => "CNAME",
+            Self::SOA => "SOA",
+            Self::PTR => "PTR",
+            Self::HINFO => "HINFO",
+            Self::MX => "MX",
+            Self::TXT => "TXT",
+            Self::SIG => "SIG",
+            Self::AAAA => "AAAA",
+            Self::SRV => "SRV",
+            Self::NAPTR => "NAPTR",
+            Self::OPT => "OPT",
+            Self::DS => "DS",
+            Self::SSHFP => "SSHFP",
+            Self::RRSIG => "RRSIG",
+            Self::NSEC => "NSEC",
+            Self::DNSKEY => "DNSKEY",
+            Self::NSEC3 => "NSEC3",
+            Self::NSEC3PARAM => "NSEC3PARAM",
+            Self::TLSA => "TLSA",
+            Self::SVCB => "SVCB",
+            Self::HTTPS => "HTTPS",
+            Self::ANY => "ANY",
+            Self::URI => "URI",
+            Self::CAA => "CAA",
+            Self::RawRr => "RawRr",
+            Self(value) => return write!(formatter, "DnsRecordType({value})"),
+        };
+        formatter.write_str(name)
+    }
+}
+
+impl From<u32> for DnsRecordType {
+    #[hot_inline]
+    fn from(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+impl From<u16> for DnsRecordType {
+    #[hot_inline]
+    fn from(value: u16) -> Self {
+        Self(u32::from(value))
+    }
+}
+
+impl From<cares_sys::ares_dns_rec_type_t> for DnsRecordType {
+    #[hot_inline]
+    fn from(value: cares_sys::ares_dns_rec_type_t) -> Self {
+        Self(value.0)
+    }
+}
+
+impl From<DnsRecordType> for u32 {
+    #[hot_inline]
+    fn from(value: DnsRecordType) -> Self {
+        value.0
+    }
+}
+
+impl From<DnsRecordType> for cares_sys::ares_dns_rec_type_t {
+    #[hot_inline]
+    fn from(value: DnsRecordType) -> Self {
+        Self(value.0)
     }
 }
 
@@ -299,7 +415,6 @@ macro_rules! ffi_conversions {
 
 ffi_conversions! {
     DnsClass => ares_dns_class_t;
-    DnsRecordType => ares_dns_rec_type_t;
     DnsSection => ares_dns_section_t;
     DnsOpcode => ares_dns_opcode_t;
     DnsRcode => ares_dns_rcode_t;
@@ -447,6 +562,14 @@ assert_layout!(DnsClass, size = 2, align = 2);
 unsafe impl NoPadding for DnsClass {}
 // SAFETY: DnsClass has a single integer leaf.
 unsafe impl RegisterLeaf for DnsClass {
+    const LEAVES: u8 = 1;
+}
+
+assert_layout!(DnsRecordType, size = 4, align = 4);
+// SAFETY: DnsRecordType is repr(transparent) over one fully initialized u32.
+unsafe impl NoPadding for DnsRecordType {}
+// SAFETY: DnsRecordType has a single integer leaf.
+unsafe impl RegisterLeaf for DnsRecordType {
     const LEAVES: u8 = 1;
 }
 

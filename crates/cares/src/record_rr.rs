@@ -89,17 +89,19 @@ impl<'a> DnsRr<'a> {
         // SAFETY: the RR and its NUL-terminated name remain alive for this immutable borrow.
         unsafe { text(sys::ares_dns_rr_get_name(self.as_ptr())) }
     }
-    /// Read the DNS resource-record type.
+    /// Read the DNS resource-record type, preserving unrecognized future codes.
     ///
     /// # Errors
-    /// Returns an error for an unsupported type value.
+    /// This implementation is infallible and preserves every numeric type value.
     ///
     /// # Panics
     /// This function has no explicit panic path.
     #[inline]
     pub fn record_type(&self) -> Result<DnsRecordType> {
         // SAFETY: self borrows a live resource record.
-        DnsRecordType::try_from(unsafe { sys::ares_dns_rr_get_type(self.as_ptr()) }.0)
+        Ok(DnsRecordType::from(unsafe {
+            sys::ares_dns_rr_get_type(self.as_ptr())
+        }))
     }
     /// Read the resource-record class. Parsed OPT records report [`DnsClass::IN`];
     /// read their EDNS0 UDP payload size through [`Self::as_opt`].
@@ -282,20 +284,24 @@ fn copy_binary(raw: *const u8, len: usize) -> Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(raw, len) }.to_vec())
 }
 
+const fn allows_empty_binary(key: Key) -> bool {
+    key.0 == sys::ARES_RR_CAA_VALUE.0
+}
+
 impl Field for Vec<u8> {
     #[inline]
     fn read(rr: &DnsRr<'_>, key: Key) -> Result<Self> {
         let mut len = 0;
         // SAFETY: rr is live and len is a writable output containing the field's byte length.
         let raw = unsafe { sys::ares_dns_rr_get_bin(rr.as_ptr(), key, &mut len) };
-        if len == 0 {
+        if raw.is_null() || (len == 0 && !allows_empty_binary(key)) {
             return Err(malformed_rr("missing required binary RR data"));
         }
         copy_binary(raw, len)
     }
     #[inline]
     fn write(rr: &mut DnsRrMut<'_>, key: Key, value: &Self) -> Result<()> {
-        if value.is_empty() {
+        if value.is_empty() && !allows_empty_binary(key) {
             return Err(AresError::invalid_input("binary RR data must not be empty"));
         }
         rr.set_binary(key, value)

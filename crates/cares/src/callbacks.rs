@@ -1,4 +1,9 @@
 //! Reentrant, single-threaded callback ownership and C unwind boundaries.
+//!
+//! In unwinding builds (`dev`/`test`), trampolines catch Rust panics with
+//! `catch_unwind` and poison the channel instead of unwinding into C. Release
+//! builds set `panic = "abort"`, aborting immediately without unwinding across
+//! FFI.
 
 use std::{
     any::Any,
@@ -35,6 +40,7 @@ pub struct CallbackState {
     panic: RefCell<Option<PanicPayload>>,
     depth: Cell<usize>,
     completed: Cell<bool>,
+    active: Cell<usize>,
 }
 
 impl CallbackState {
@@ -144,6 +150,25 @@ impl CallbackState {
     pub fn is_completed(&self) -> bool {
         self.completed.get()
     }
+
+    /// Returns the number of live uncompleted [`CallbackSlot`] instances in `O(1)`.
+    ///
+    /// # Panics
+    /// This function does not panic.
+    #[hot_inline]
+    pub fn active_count(&self) -> usize {
+        self.active.get()
+    }
+
+    #[hot_inline]
+    fn increment_active(&self) {
+        self.active.set(self.active.get().saturating_add(1));
+    }
+
+    #[hot_inline]
+    fn decrement_active(&self) {
+        self.active.set(self.active.get().saturating_sub(1));
+    }
 }
 
 impl Drop for CallbackState {
@@ -186,6 +211,7 @@ impl<F> CallbackSlot<F> {
     /// This function has no explicit panic path; allocation follows Rust's
     /// allocator failure policy.
     pub fn new(state: Rc<CallbackState>, callback: F) -> Rc<Self> {
+        state.increment_active();
         Rc::new(Self {
             callback: RefCell::new(Some(callback)),
             state,
@@ -227,8 +253,18 @@ impl<F> CallbackSlot<F> {
     /// This function does not panic.
     #[hot_inline]
     pub fn mark_completed(&self) {
-        self.completed.set(true);
+        if !self.completed.replace(true) {
+            self.state.decrement_active();
+        }
         self.state.mark_completed();
+    }
+}
+
+impl<F> Drop for CallbackSlot<F> {
+    fn drop(&mut self) {
+        if !self.completed.get() {
+            self.state.decrement_active();
+        }
     }
 }
 

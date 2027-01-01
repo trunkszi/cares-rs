@@ -30,6 +30,7 @@ use crate::error::{AresError, Result};
 const OPT_SENDBUF_SIZE: c_uint = ares_socket_opt_t::ARES_SOCKET_OPT_SENDBUF_SIZE.0;
 const OPT_RECVBUF_SIZE: c_uint = ares_socket_opt_t::ARES_SOCKET_OPT_RECVBUF_SIZE.0;
 const OPT_BIND_DEVICE: c_uint = ares_socket_opt_t::ARES_SOCKET_OPT_BIND_DEVICE.0;
+const SOCKET_TYPE_FLAGS: c_int = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
 /// READ/WRITE interest requested for one descriptor.
 #[register_pass]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -156,10 +157,15 @@ impl SharedChannelState {
     }
     /// Installs the consumer that receives interest changes.
     pub fn set_readiness_sink(&self, sink: Rc<dyn ReadinessSink>) {
+        if self.sink_failed.get() {
+            self.catch_sink(|| drop(sink));
+            self.detach_failed_sink();
+            return;
+        }
         let previous = self.sink.borrow_mut().replace(sink);
         self.catch_sink(|| drop(previous));
         if self.sink_failed.get() {
-            self.shutdown();
+            self.detach_failed_sink();
         }
     }
     /// Coalesces readiness for a live `fd`; flags are OR-ed, order is kept.
@@ -167,7 +173,7 @@ impl SharedChannelState {
     /// notifications cannot identify a completion from a previous generation.
     #[inline]
     pub fn on_ready(&self, fd: ares_socket_t, readable: bool, writable: bool) {
-        if fd < 0 || !self.sockets.borrow().contains_key(&fd) {
+        if fd < 0 || !self.owns_active_socket(fd) {
             return;
         }
         let mut events = 0u32;
@@ -310,7 +316,8 @@ impl SharedChannelState {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        if socket_type == libc::SOCK_STREAM {
+        let base_type = socket_type & !SOCKET_TYPE_FLAGS;
+        if base_type == libc::SOCK_STREAM {
             let value: c_int = 1;
             // SAFETY: `fd` is a freshly created stream socket and `value` is a valid c_int readable
             // for size_of::<c_int>() bytes. The result is deliberately ignored: TCP_NODELAY is not
@@ -329,7 +336,7 @@ impl SharedChannelState {
             fd,
             SocketEntry {
                 generation,
-                socket_type,
+                socket_type: base_type,
                 ..SocketEntry::default()
             },
         );
@@ -363,14 +370,18 @@ impl SharedChannelState {
     /// Applies one `asetsockopt` request from a safe byte slice.
     /// The raw hook validates its pointer and length and delegates here.
     /// # Errors
-    /// Returns `EINVAL` for a short value or an empty device name, `ENOSYS`
-    /// for TCP fast open and unknown options, and the `setsockopt(2)` error.
+    /// Returns `EBADF` for an unowned descriptor or after a readiness-sink panic,
+    /// `EINVAL` for a short value or an empty device name, `ENOSYS` for TCP fast
+    /// open and unknown options, and the `setsockopt(2)` error.
     pub fn apply_socket_option(
         &self,
         fd: ares_socket_t,
         opt: ares_socket_opt_t,
         value: &[u8],
     ) -> io::Result<()> {
+        if !self.owns_active_socket(fd) {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
         match opt.0 {
             OPT_SENDBUF_SIZE | OPT_RECVBUF_SIZE => {
                 let Some(size) = read_int(value) else {
@@ -446,7 +457,7 @@ impl SharedChannelState {
     /// Records the READ/WRITE interest c-ares reported for `fd`.
     /// Unknown descriptors are ignored; scoped updates are queued.
     pub fn on_socket_state(&self, fd: ares_socket_t, readable: bool, writable: bool) {
-        if fd < 0 {
+        if fd < 0 || self.sink_failed.get() || self.closing.get() {
             return;
         }
         let interest = SocketInterest { readable, writable };
@@ -483,6 +494,10 @@ impl SharedChannelState {
         self.next_generation.set(generation);
         Ok(generation)
     }
+    #[hot_inline]
+    pub(super) fn owns_active_socket(&self, fd: ares_socket_t) -> bool {
+        !self.sink_failed.get() && !self.closing.get() && self.sockets.borrow().contains_key(&fd)
+    }
     fn cached_peer(&self, fd: ares_socket_t) -> Option<(sockaddr_storage, ares_socklen_t)> {
         self.sockets.borrow().get(&fd).and_then(|entry| entry.peer)
     }
@@ -492,6 +507,9 @@ impl SharedChannelState {
             return;
         }
         for update in pending {
+            if self.sink_failed.get() || self.closing.get() {
+                break;
+            }
             let current = self.sockets.borrow().get(&update.fd).map(|e| e.generation);
             if current != Some(update.generation) {
                 continue;
@@ -511,6 +529,16 @@ impl SharedChannelState {
             }
         }
     }
+    #[cold_sink]
+    fn detach_failed_sink(&self) {
+        // Detach the panicking sink and stop readiness progress without closing live
+        // descriptors while c-ares may still be executing on the stack; ordered close
+        // happens through `aclose` / `ares_destroy` or final `SharedChannelState::drop`.
+        let detached = self.sink.borrow_mut().take();
+        self.catch_sink(|| drop(detached));
+        self.pending.borrow_mut().clear();
+        self.ready.borrow_mut().clear();
+    }
     fn notify_sink(&self, callback: impl FnOnce(&dyn ReadinessSink)) {
         if self.sink_failed.get() {
             return;
@@ -521,7 +549,7 @@ impl SharedChannelState {
         }
         self.catch_sink(|| drop(sink));
         if self.sink_failed.get() {
-            self.shutdown();
+            self.detach_failed_sink();
         }
     }
 }

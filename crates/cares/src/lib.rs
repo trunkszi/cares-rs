@@ -67,14 +67,13 @@ impl QueryHandle {
 mod support {
     use std::{
         cell::{Cell, RefCell},
-        ffi::{CStr, CString},
-        panic::{AssertUnwindSafe, catch_unwind},
+        ffi::CString,
         ptr,
         rc::{Rc, Weak},
     };
 
     use cares_sys as sys;
-    use libc::{c_char, c_int, c_void};
+    use libc::{c_int, c_void};
 
     use crate::{
         callbacks::{
@@ -82,17 +81,14 @@ mod support {
         },
         error::{AresError, AresStatus, Result},
         record::{DnsRecord, DnsRecordRef},
-        resolver::{
-            ChannelCtx, HostOutcome, NameInfoOutcome, QueryHandle, QueryOutcome, ServerStateEvent,
-        },
+        resolver::{ChannelCtx, HostOutcome, NameInfoOutcome, QueryHandle, QueryOutcome},
         socket_bridge::SharedChannelState,
-        types::{DnsClass, DnsRecordType, HostEntry, NameInfo, ServerStateFlags},
+        types::{DnsClass, DnsRecordType, HostEntry, NameInfo},
     };
 
     pub(crate) type QueryFn = Box<dyn for<'cb> FnOnce(Result<DnsRecordRef<'cb>>, usize) + 'static>;
     pub(crate) type HostFn = Box<dyn FnOnce(Result<HostEntry>, usize) + 'static>;
     pub(crate) type NameInfoFn = Box<dyn FnOnce(Result<NameInfo>, usize) + 'static>;
-    pub(crate) type ServerStateCallback = Option<Rc<dyn Fn(ServerStateEvent)>>;
 
     /// Type-erased callback slot held by one table entry.
     pub(crate) enum SlotKind {
@@ -140,6 +136,8 @@ mod support {
         entries: Vec<Option<Entry>>,
         /// Retired index and the generation the next occupant must use.
         free: Vec<(u32, u32)>,
+        /// Number of currently occupied entries in `entries`.
+        occupied: usize,
     }
 
     impl CallbackTable {
@@ -155,6 +153,7 @@ mod support {
                     slot,
                     _record: record,
                 });
+                self.occupied += 1;
                 return Ok(QueryHandle {
                     index,
                     generation,
@@ -168,11 +167,25 @@ mod support {
                 slot,
                 _record: record,
             }));
+            self.occupied += 1;
             Ok(QueryHandle {
                 index,
                 generation: 1,
                 resolver_id,
             })
+        }
+        fn insert_with_arg(
+            &mut self,
+            slot: SlotKind,
+            record: Option<DnsRecord>,
+            resolver_id: u64,
+        ) -> Result<(QueryHandle, *mut c_void)> {
+            if self.free.is_empty() && u32::try_from(self.entries.len()).is_err() {
+                return Err(AresError::invalid_input("too many in-flight queries"));
+            }
+            let arg = slot.raw_arg();
+            let handle = self.insert(slot, record, resolver_id)?;
+            Ok((handle, arg))
         }
         fn get(&self, handle: QueryHandle) -> Option<&Entry> {
             self.entries
@@ -186,10 +199,16 @@ mod support {
                 .get_mut(index as usize)
                 .and_then(|entry| entry.take());
             // Exhausted generations leave their slot retired so old handles never become current.
-            if let Some(entry) = taken
-                && let Some(generation) = entry.generation.checked_add(1)
-            {
-                self.free.push((index, generation));
+            if let Some(entry) = taken {
+                self.occupied = self.occupied.saturating_sub(1);
+                if let Some(generation) = entry.generation.checked_add(1) {
+                    self.free.push((index, generation));
+                }
+            }
+        }
+        fn retire_handle(&mut self, handle: QueryHandle) {
+            if self.get(handle).is_some() {
+                self.retire(handle.index);
             }
         }
         pub(crate) fn take_slot(&mut self, handle: QueryHandle) -> bool {
@@ -212,15 +231,13 @@ mod support {
                 }
             }
         }
-        pub(crate) fn active_count(&self) -> usize {
-            self.entries
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|entry| !entry.slot.is_completed())
-                })
-                .count()
+        #[cfg(test)]
+        pub(crate) fn slot_capacity(&self) -> usize {
+            self.entries.len()
+        }
+        #[cfg(test)]
+        pub(crate) fn occupied_count(&self) -> usize {
+            self.occupied
         }
     }
 
@@ -237,7 +254,6 @@ mod support {
         /// Set while an FFI call that may invoke user code is on the stack.
         pub(crate) driving: Cell<bool>,
         pub(crate) stopping: Cell<bool>,
-        pub(crate) server_state_cb: RefCell<ServerStateCallback>,
         /// Self-reference for upgrades inside callbacks, without a strong cycle.
         pub(crate) self_weak: Weak<ResolverHost>,
     }
@@ -416,193 +432,202 @@ mod support {
             query_slot(host, callback),
             None,
             Submission::Query { name, record_type },
-            reclaim::<QueryFn>,
         )
     }
 
-    /// Registers `slot`, starts the submission, and reclaims the slot when c-ares reports
-    /// a failure without delivering a callback.
+    enum ValidatedSubmission<'a> {
+        Query {
+            name: CString,
+            record_type: DnsRecordType,
+        },
+        Record {
+            raw: *const sys::ares_dns_record_t,
+        },
+        HostName {
+            name: CString,
+            family: c_int,
+        },
+        HostAddress {
+            address: &'a [u8],
+            length: c_int,
+            family: c_int,
+        },
+        NameInfo {
+            storage: libc::sockaddr_storage,
+            length: u32,
+            flags: c_int,
+        },
+    }
+
+    impl<'a> Submission<'a> {
+        fn validate(self) -> Result<ValidatedSubmission<'a>> {
+            match self {
+                Self::Query { name, record_type } => {
+                    Ok(ValidatedSubmission::Query { name, record_type })
+                }
+                Self::Record { raw } => Ok(ValidatedSubmission::Record { raw }),
+                Self::HostName { name, family } => {
+                    Ok(ValidatedSubmission::HostName { name, family })
+                }
+                Self::HostAddress { address, family } => {
+                    let length = c_int::try_from(address.len())
+                        .map_err(|_| AresError::invalid_input("address is too long"))?;
+                    Ok(ValidatedSubmission::HostAddress {
+                        address,
+                        length,
+                        family,
+                    })
+                }
+                Self::NameInfo { sockaddr, flags } => {
+                    if !(2..=core::mem::size_of::<libc::sockaddr_storage>())
+                        .contains(&sockaddr.len())
+                    {
+                        return Err(AresError::invalid_input(
+                            "socket address length is outside the sockaddr bounds",
+                        ));
+                    }
+                    let length = u32::try_from(sockaddr.len())
+                        .map_err(|_| AresError::invalid_input("socket address is too long"))?;
+                    let storage = crate::resolver::aligned_sockaddr(sockaddr);
+                    Ok(ValidatedSubmission::NameInfo {
+                        storage,
+                        length,
+                        flags,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Registers `slot`, starts the submission, retires synchronously completed slots,
+    /// and tombstones closures on post-enqueue errors or poison without reclaiming `arg`.
     pub(crate) fn dispatch(
         host: &ResolverHost,
         slot: SlotKind,
         record: Option<DnsRecord>,
         submission: Submission<'_>,
-        reclaim: unsafe fn(*mut c_void),
     ) -> Result<QueryHandle> {
         if host.stopping.get() {
             return Err(AresError::from_status(AresStatus::Cancelled));
         }
         let channel = host.ready()?;
-        let arg = slot.raw_arg();
-        let handle = match host
-            .table
-            .borrow_mut()
-            .insert(slot, record, host.resolver_id)
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                // SAFETY: the raw reference was never handed to c-ares.
-                unsafe { reclaim(arg) };
-                return Err(error);
-            }
-        };
+        let validated = submission.validate()?;
+        let (handle, arg) =
+            host.table
+                .borrow_mut()
+                .insert_with_arg(slot, record, host.resolver_id)?;
         let status = {
             let _driving = DrivingGuard::enter(host);
-            host.sockets
-                .with_process_scope(|| -> Result<sys::ares_status_t> {
-                    match submission {
-                        Submission::Query { name, record_type } => {
-                            // SAFETY: the channel is live, `name` is NUL-terminated for the
-                            // call, and `arg` is a strong reference created by `raw_arg`.
-                            Ok(unsafe {
-                                sys::ares_query_dnsrec(
-                                    channel,
-                                    name.as_ptr(),
-                                    sys::ares_dns_class_t(DnsClass::IN.as_raw()),
-                                    sys::ares_dns_rec_type_t(record_type.as_raw()),
-                                    Some(dns_trampoline::<QueryFn>),
-                                    arg,
-                                    ptr::null_mut(),
-                                )
-                            })
-                        }
-                        Submission::Record { raw } => {
-                            // SAFETY: the channel is live, `raw` points at the clone
-                            // retained by the table entry, and `arg` is a strong reference.
-                            Ok(unsafe {
-                                sys::ares_send_dnsrec(
-                                    channel,
-                                    raw,
-                                    Some(dns_trampoline::<QueryFn>),
-                                    arg,
-                                    ptr::null_mut(),
-                                )
-                            })
-                        }
-                        Submission::HostName { name, family } => {
-                            // SAFETY: the channel is live, `name` is NUL-terminated for the
-                            // call, and `arg` is a strong reference to the slot.
-                            unsafe {
-                                sys::ares_gethostbyname(
-                                    channel,
-                                    name.as_ptr(),
-                                    family,
-                                    Some(host_trampoline::<HostFn>),
-                                    arg,
-                                );
-                            }
-                            Ok(sys::ares_status_t::ARES_SUCCESS)
-                        }
-                        Submission::HostAddress { address, family } => {
-                            let length = c_int::try_from(address.len())
-                                .map_err(|_| AresError::invalid_input("address is too long"))?;
-                            // SAFETY: the channel is live, `address` is readable for
-                            // `length` bytes, and `arg` is a strong reference to the slot.
-                            unsafe {
-                                sys::ares_gethostbyaddr(
-                                    channel,
-                                    address.as_ptr().cast(),
-                                    length,
-                                    family,
-                                    Some(host_trampoline::<HostFn>),
-                                    arg,
-                                );
-                            }
-                            Ok(sys::ares_status_t::ARES_SUCCESS)
-                        }
-                        Submission::NameInfo { sockaddr, flags } => {
-                            let length = u32::try_from(sockaddr.len()).map_err(|_| {
-                                AresError::invalid_input("socket address is too long")
-                            })?;
-                            let storage = crate::resolver::aligned_sockaddr(sockaddr);
-                            // SAFETY: the channel is live, `storage` is aligned and readable
-                            // for `length` bytes, and `arg` is a strong reference to the slot.
-                            unsafe {
-                                sys::ares_getnameinfo(
-                                    channel,
-                                    (&raw const storage).cast::<libc::sockaddr>(),
-                                    length,
-                                    flags,
-                                    Some(nameinfo_trampoline::<NameInfoFn>),
-                                    arg,
-                                );
-                            }
-                            Ok(sys::ares_status_t::ARES_SUCCESS)
-                        }
+            host.sockets.with_process_scope(|| match validated {
+                ValidatedSubmission::Query { name, record_type } => {
+                    // SAFETY: the channel is live, `name` is NUL-terminated for the
+                    // call, and `arg` is a strong reference created by `raw_arg`.
+                    unsafe {
+                        sys::ares_query_dnsrec(
+                            channel,
+                            name.as_ptr(),
+                            sys::ares_dns_class_t(DnsClass::IN.as_raw()),
+                            sys::ares_dns_rec_type_t(record_type.as_raw()),
+                            Some(dns_trampoline::<QueryFn>),
+                            arg,
+                            ptr::null_mut(),
+                        )
                     }
-                })?
+                }
+                ValidatedSubmission::Record { raw } => {
+                    // SAFETY: the channel is live, `raw` points at the clone
+                    // retained by the table entry, and `arg` is a strong reference.
+                    unsafe {
+                        sys::ares_send_dnsrec(
+                            channel,
+                            raw,
+                            Some(dns_trampoline::<QueryFn>),
+                            arg,
+                            ptr::null_mut(),
+                        )
+                    }
+                }
+                ValidatedSubmission::HostName { name, family } => {
+                    // SAFETY: the channel is live, `name` is NUL-terminated for the
+                    // call, and `arg` is a strong reference to the slot.
+                    unsafe {
+                        sys::ares_gethostbyname(
+                            channel,
+                            name.as_ptr(),
+                            family,
+                            Some(host_trampoline::<HostFn>),
+                            arg,
+                        );
+                    }
+                    sys::ares_status_t::ARES_SUCCESS
+                }
+                ValidatedSubmission::HostAddress {
+                    address,
+                    length,
+                    family,
+                } => {
+                    // SAFETY: the channel is live, `address` is readable for
+                    // `length` bytes, and `arg` is a strong reference to the slot.
+                    unsafe {
+                        sys::ares_gethostbyaddr(
+                            channel,
+                            address.as_ptr().cast(),
+                            length,
+                            family,
+                            Some(host_trampoline::<HostFn>),
+                            arg,
+                        );
+                    }
+                    sys::ares_status_t::ARES_SUCCESS
+                }
+                ValidatedSubmission::NameInfo {
+                    storage,
+                    length,
+                    flags,
+                } => {
+                    // SAFETY: the channel is live, `storage` is aligned and readable
+                    // for `length` bytes, and `arg` is a strong reference to the slot.
+                    unsafe {
+                        sys::ares_getnameinfo(
+                            channel,
+                            (&raw const storage).cast::<libc::sockaddr>(),
+                            length,
+                            flags,
+                            Some(nameinfo_trampoline::<NameInfoFn>),
+                            arg,
+                        );
+                    }
+                    sys::ares_status_t::ARES_SUCCESS
+                }
+            })
         };
-        if host.is_poisoned() || host.sockets.readiness_sink_failed() {
-            return Err(AresError::CallbackPanicked);
-        }
         let completed = host
             .table
             .borrow()
             .get(handle)
             .is_some_and(|entry| entry.slot.is_completed());
-        if !completed && !AresStatus::from(status).is_success() {
-            // SAFETY: c-ares failed without delivering a callback, so the trampoline never
-            // reconstructed the raw reference.
-            unsafe { reclaim(arg) };
-            host.table.borrow_mut().retire(handle.index);
+        if completed {
+            host.table.borrow_mut().retire_handle(handle);
+            if host.is_poisoned() {
+                return Err(AresError::CallbackPanicked);
+            }
+            return Ok(handle);
+        }
+        if !AresStatus::from(status).is_success() || host.is_poisoned() {
+            // Every pre-enqueue c-ares failure invokes the callback synchronously
+            // (`completed == true`). Reaching here with `!completed` means c-ares
+            // already linked the query (holding `arg`) into `channel->all_queries`
+            // (e.g. post-enqueue OOM in `ares_send_query`, or a readiness-sink panic
+            // on scope exit). Never reclaim `arg` here: tombstone the closure so
+            // `ares_finish_query` / `ares_destroy` releases `arg` once with zero UAF
+            // and zero user callback delivery.
+            host.table.borrow_mut().take_slot(handle);
+            if host.is_poisoned() {
+                return Err(AresError::CallbackPanicked);
+            }
             return Err(AresError::from_status(status));
         }
         Ok(handle)
-    }
-
-    /// # Safety
-    /// `arg` must be a pointer produced by `Rc::into_raw` for a slot of type `F` whose
-    /// ownership was never transferred to a c-ares callback.
-    pub(crate) unsafe fn reclaim<F>(arg: *mut c_void) {
-        // SAFETY: the caller guarantees the pointer came from Rc::into_raw for this slot
-        // type and was not consumed by a trampoline.
-        drop(unsafe { Rc::from_raw(arg.cast::<CallbackSlot<F>>()) });
-    }
-
-    /// Forwards one server health transition to the registered Rust closure.
-    ///
-    /// # Safety
-    /// `data` must be non-null and point to the registered `ResolverHost` allocation,
-    /// which must remain alive throughout this callback and every callback issued
-    /// during channel destruction. If non-null, `server_string` must point to a
-    /// readable NUL-terminated C string valid for the duration of this call. The
-    /// callback must execute on the channel owner thread without an exclusive
-    /// reference to the host.
-    pub(crate) unsafe extern "C" fn server_state_trampoline(
-        server_string: *const c_char,
-        success: sys::ares_bool_t,
-        flags: c_int,
-        data: *mut c_void,
-    ) {
-        // SAFETY: `data` is the `Rc<ResolverHost>` allocation registered once with this
-        // channel; the resolver keeps it alive until after the final ares_destroy call.
-        let host = unsafe { &*data.cast::<ResolverHost>() };
-        if host.is_poisoned() {
-            return;
-        }
-        let server = if server_string.is_null() {
-            None
-        } else {
-            Some(
-                // SAFETY: c-ares passes a NUL-terminated string valid for the call.
-                unsafe { CStr::from_ptr(server_string) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
-        let event = ServerStateEvent {
-            server,
-            success: success == sys::ares_bool_t::ARES_TRUE,
-            flags: ServerStateFlags::from_bits_retain(flags),
-        };
-        let callback = match host.server_state_cb.try_borrow() {
-            Ok(borrowed) => borrowed.as_ref().cloned(),
-            Err(_) => None,
-        };
-        let Some(callback) = callback else { return };
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(event))) {
-            host.state.poison(payload);
-        }
     }
     #[cfg(test)]
     mod generation_tests {

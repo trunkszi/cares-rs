@@ -45,7 +45,6 @@ impl ChannelCtx<'_> {
             query_slot(self.host, callback),
             Some(owned),
             Submission::Record { raw },
-            reclaim::<QueryFn>,
         )
     }
 

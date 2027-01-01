@@ -175,7 +175,7 @@ macro_rules! read_methods {
             Ok(DnsQuestion {
                 // SAFETY: c-ares retains this NUL-terminated name until exclusive mutation or drop.
                 name: unsafe { text(name) }?,
-                record_type: DnsRecordType::try_from(record_type.0)?,
+                record_type: DnsRecordType::from(record_type),
                 class: DnsClass::try_from(class.0)?,
             })
         }

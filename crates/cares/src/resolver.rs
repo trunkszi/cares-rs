@@ -12,6 +12,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::CString,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -23,19 +24,20 @@ use libc::c_int;
 
 pub use crate::{LibraryGuard, QueryHandle, callbacks::ServerStateEvent};
 use crate::{
-    callbacks::CallbackState,
+    callbacks::{CallbackState, NotificationSlot, server_state_trampoline},
     error::{AresError, AresStatus, Result},
     options::ResolverOptions,
     record::{DnsRecord, DnsRecordRef},
     socket_bridge::{ReadinessSink, SharedChannelState, SocketInterest},
     support::{
-        CallbackTable, DrivingGuard, HostFn, NameInfoFn, QueryFn, ResolverHost, Submission,
-        dispatch, host_slot, nameinfo_slot, query_slot, reclaim, server_state_trampoline,
-        submit_query_on,
+        CallbackTable, DrivingGuard, ResolverHost, Submission, dispatch, host_slot, nameinfo_slot,
+        query_slot, submit_query_on,
     },
     timer::{TimerDeadline, TimerState},
     types::{DnsRecordType, HostEntry, NameInfo},
 };
+
+type ServerStateHandler = Box<dyn FnMut(ServerStateEvent)>;
 
 static NEXT_RESOLVER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -80,18 +82,42 @@ pub struct PollOutcome {
     pub pending: usize,
 }
 
-/// Tracks the descriptors c-ares currently wants polled by the proactor driver.
+/// Tracks the descriptors c-ares currently wants polled by the proactor driver
+/// while forwarding updates to an optional caller-installed observer sink.
 #[derive(Default)]
 struct SocketInterestTable {
     interests: RefCell<HashMap<sys::ares_socket_t, SocketInterest>>,
+    observer: RefCell<Option<Rc<dyn ReadinessSink>>>,
+}
+
+impl SocketInterestTable {
+    fn set_observer(&self, observer: Rc<dyn ReadinessSink>) {
+        let previous = self.observer.borrow_mut().replace(observer);
+        drop(previous);
+    }
+
+    fn clear_observer(&self) {
+        let previous = self.observer.borrow_mut().take();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(previous))) {
+            std::mem::forget(payload);
+        }
+    }
 }
 
 impl ReadinessSink for SocketInterestTable {
     fn update_interest(&self, fd: sys::ares_socket_t, interest: SocketInterest) {
         self.interests.borrow_mut().insert(fd, interest);
+        let observer = self.observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer.update_interest(fd, interest);
+        }
     }
     fn remove_interest(&self, fd: sys::ares_socket_t) {
         self.interests.borrow_mut().remove(&fd);
+        let observer = self.observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer.remove_interest(fd);
+        }
     }
 }
 
@@ -103,6 +129,7 @@ pub(crate) struct Channel {
     host: Rc<ResolverHost>,
     sockets: Rc<SharedChannelState>,
     interest: Rc<SocketInterestTable>,
+    server_state_slot: Option<Rc<NotificationSlot<ServerStateHandler, ServerStateEvent>>>,
     timer: TimerState,
     /// Kept alive because c-ares may retain pointers into these options.
     _options: ResolverOptions,
@@ -131,7 +158,6 @@ impl Channel {
             table: RefCell::new(CallbackTable::default()),
             driving: std::cell::Cell::new(false),
             stopping: Cell::new(false),
-            server_state_cb: RefCell::new(None),
             self_weak: weak.clone(),
         });
         let timer = TimerState::new();
@@ -155,21 +181,13 @@ impl Channel {
             return Err(error);
         }
         sockets.set_readiness_sink(Rc::clone(&interest) as Rc<dyn ReadinessSink>);
-        // SAFETY: the `data` pointer is the live `Rc<ResolverHost>` allocation, kept
-        // alive until after the final `ares_destroy` call that can reach it.
-        unsafe {
-            sys::ares_set_server_state_callback(
-                channel,
-                Some(server_state_trampoline),
-                Rc::as_ptr(&host).cast_mut().cast(),
-            );
-        }
         // SAFETY: The freshly initialized channel remains owned by this resolver.
         let _deadline = unsafe { timer.refresh(channel) };
         Ok(Self {
             host,
             sockets,
             interest,
+            server_state_slot: None,
             timer,
             _options: options,
             _guard: guard,
@@ -211,7 +229,6 @@ impl Channel {
             query_slot(&self.host, callback),
             Some(owned),
             Submission::Record { raw },
-            reclaim::<QueryFn>,
         )
     }
 
@@ -239,7 +256,6 @@ impl Channel {
                 name: CString::new(name)?,
                 family,
             },
-            reclaim::<HostFn>,
         )
     }
 
@@ -267,7 +283,6 @@ impl Channel {
             host_slot(&self.host, callback),
             None,
             Submission::HostAddress { address, family },
-            reclaim::<HostFn>,
         )
     }
 
@@ -294,7 +309,6 @@ impl Channel {
             nameinfo_slot(&self.host, callback),
             None,
             Submission::NameInfo { sockaddr, flags },
-            reclaim::<NameInfoFn>,
         )
     }
 
@@ -310,8 +324,14 @@ impl Channel {
         let channel = self.host.ready()?;
         {
             let _driving = DrivingGuard::enter(&self.host);
-            // SAFETY: `channel` is live and remains usable after cancellation.
-            unsafe { sys::ares_cancel(channel) };
+            self.sockets.with_process_scope(|| {
+                // SAFETY: `channel` is live and remains usable after cancellation.
+                unsafe { sys::ares_cancel(channel) };
+            });
+        }
+        self.host.table.borrow_mut().sweep();
+        if self.is_poisoned() {
+            return Err(AresError::CallbackPanicked);
         }
         self.advance()?;
         // SAFETY: ready() validated this resolver-owned channel, retained across the native call.
@@ -331,11 +351,21 @@ impl Channel {
     /// Re-reads system resolver configuration into the live channel.
     ///
     /// # Errors
-    /// Returns the `ares_reinit` status or the channel-liveness error.
+    /// Returns [`AresError::CallbackPanicked`] when poisoned, the `ares_reinit`
+    /// status, or the channel-liveness error.
     pub(crate) fn reinit(&mut self) -> Result<()> {
         let channel = self.host.ready()?;
-        // SAFETY: `channel` is live; reinit replaces configuration in place.
-        let status = unsafe { sys::ares_reinit(channel) };
+        let status = {
+            let _driving = DrivingGuard::enter(&self.host);
+            self.sockets.with_process_scope(|| {
+                // SAFETY: `channel` is live; reinit replaces configuration in place.
+                unsafe { sys::ares_reinit(channel) }
+            })
+        };
+        self.host.table.borrow_mut().sweep();
+        if self.is_poisoned() {
+            return Err(AresError::CallbackPanicked);
+        }
         AresError::check(status)?;
         // SAFETY: ready() validated this resolver-owned channel, retained across the native call.
         let _deadline = unsafe { self.timer.refresh(channel) };
@@ -352,10 +382,13 @@ impl Channel {
         let csv = CString::new(csv)?;
         let status = {
             let _driving = DrivingGuard::enter(&self.host);
-            // SAFETY: `channel` is live and `csv` is NUL-terminated; c-ares copies the
-            // string before returning.
-            unsafe { sys::ares_set_servers_ports_csv(channel, csv.as_ptr()) }
+            self.sockets.with_process_scope(|| {
+                // SAFETY: `channel` is live and `csv` is NUL-terminated; c-ares copies the
+                // string before returning.
+                unsafe { sys::ares_set_servers_ports_csv(channel, csv.as_ptr()) }
+            })
         };
+        self.host.table.borrow_mut().sweep();
         if self.is_poisoned() {
             return Err(AresError::CallbackPanicked);
         }
@@ -392,7 +425,26 @@ impl Channel {
     where
         F: Fn(ServerStateEvent) + 'static,
     {
-        *self.host.server_state_cb.borrow_mut() = Some(Rc::new(callback));
+        let channel = self.host.channel.get();
+        if channel.is_null() {
+            return;
+        }
+        let slot = NotificationSlot::new(
+            Rc::clone(&self.host.state),
+            Box::new(callback) as ServerStateHandler,
+        );
+        // SAFETY: `channel` is live on this owner thread, `slot` matches the exact
+        // `NotificationSlot<ServerStateHandler, ServerStateEvent>` type expected by
+        // `server_state_trampoline`, and `self.server_state_slot` retains it until
+        // replaced outside C or after `ares_destroy` in `Drop`.
+        unsafe {
+            sys::ares_set_server_state_callback(
+                channel,
+                Some(server_state_trampoline::<ServerStateHandler>),
+                Rc::as_ptr(&slot).cast_mut().cast(),
+            );
+        }
+        self.server_state_slot = Some(slot);
     }
 
     /// Reports whether a completion callback or readiness sink panicked.
@@ -455,13 +507,14 @@ impl Channel {
         self.sockets.socket_generation(fd) == Some(generation)
     }
 
-    /// Replaces the readiness sink driven by the internal socket bridge.
+    /// Installs a secondary readiness observer while preserving internal proactor tracking.
     ///
     /// # Errors
-    /// Returns the channel-liveness error after the resolver is destroyed.
+    /// Returns [`AresError::CallbackPanicked`] when poisoned or the channel-liveness
+    /// error after the resolver is destroyed.
     pub(crate) fn install_readiness_sink(&mut self, sink: Rc<dyn ReadinessSink>) -> Result<()> {
         self.host.ready()?;
-        self.sockets.set_readiness_sink(sink);
+        self.interest.set_observer(sink);
         Ok(())
     }
 
@@ -509,9 +562,19 @@ impl Channel {
         })
     }
 
-    /// Returns the number of queries that have not yet been retired.
+    /// Returns the number of queries that have not yet been retired in `O(1)`.
     pub(crate) fn active_queries(&self) -> usize {
-        self.host.table.borrow().active_count()
+        self.host.state.active_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn callback_table_len(&self) -> usize {
+        self.host.table.borrow().slot_capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn callback_table_occupied(&self) -> usize {
+        self.host.table.borrow().occupied_count()
     }
 
     /// Hands buffered socket events and one expired timer deadline to c-ares.
@@ -524,6 +587,7 @@ impl Channel {
         let mut events: Vec<sys::ares_fd_events_t> = Vec::new();
         self.sockets.drain_ready(&mut events);
         let mut advanced = false;
+        let mut failed_status: Option<sys::ares_status_t> = None;
         {
             let _driving = DrivingGuard::enter(&self.host);
             if !events.is_empty() {
@@ -536,31 +600,34 @@ impl Channel {
                         sys::ARES_PROCESS_FLAG_SKIP_NON_FD.0,
                     )
                 };
-                if self.is_poisoned() {
-                    return Err(AresError::CallbackPanicked);
+                if !AresStatus::from(status).is_success() {
+                    failed_status = Some(status);
+                } else {
+                    advanced = true;
                 }
-                AresError::check(status)?;
-                advanced = true;
             }
-            if self.timer.take_expired() {
+            if failed_status.is_none() && !self.is_poisoned() && self.timer.take_expired() {
                 // SAFETY: The channel is live; null and zero mean timeout-only processing.
                 let status = unsafe {
                     self.sockets
                         .process_fds(channel, ptr::null(), 0, sys::ARES_PROCESS_FLAG_NONE.0)
                 };
-                if self.is_poisoned() {
-                    return Err(AresError::CallbackPanicked);
+                if !AresStatus::from(status).is_success() {
+                    failed_status = Some(status);
+                } else {
+                    advanced = true;
                 }
-                AresError::check(status)?;
-                advanced = true;
             }
         }
-        if self.is_poisoned() || self.sockets.readiness_sink_failed() {
+        self.host.table.borrow_mut().sweep();
+        if self.is_poisoned() {
             return Err(AresError::CallbackPanicked);
+        }
+        if let Some(status) = failed_status {
+            return Err(AresError::from_status(status));
         }
         // SAFETY: ready() validated this resolver-owned channel, retained across the native call.
         let _deadline = unsafe { self.timer.refresh(channel) };
-        self.host.table.borrow_mut().sweep();
         Ok(advanced)
     }
 }
@@ -569,13 +636,17 @@ impl Drop for Channel {
     fn drop(&mut self) {
         let channel = self.host.channel.replace(ptr::null_mut());
         if !channel.is_null() {
-            // SAFETY: the channel is live, and the host, callback slots and socket
-            // state stay valid while ares_destroy delivers ARES_EDESTRUCTION to every
-            // pending query. New submissions are refused because the stored channel
-            // pointer is already null.
-            unsafe { sys::ares_destroy(channel) };
+            let _driving = DrivingGuard::enter(&self.host);
+            self.sockets.with_process_scope(|| {
+                // SAFETY: the channel is live, and the host, callback slots, server-state
+                // slot, and socket state stay valid while ares_destroy delivers
+                // ARES_EDESTRUCTION to every pending query. New submissions are refused
+                // because the stored channel pointer is already null.
+                unsafe { sys::ares_destroy(channel) };
+            });
         }
         self.sockets.shutdown();
+        self.interest.clear_observer();
         self.timer.disarm();
     }
 }
