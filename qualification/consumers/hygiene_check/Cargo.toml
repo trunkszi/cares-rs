@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "hygiene-check"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "External consumer macro hygiene check for cares-rs"
+
+[dependencies]
+cares = { path = "../../../crates/cares", default-features = false, features = ["pre-release"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"

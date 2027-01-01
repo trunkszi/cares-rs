@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "cares-fuzz"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Isolated libFuzzer targets for cares-rs"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", default-features = false, features = ["derive"] }
+cares = { path = "../../crates/cares", default-features = false, features = ["pre-release"] }
+cares-sys = { path = "../../crates/cares-sys", default-features = false, features = ["pre-release"] }
+libc = { version = "0.2", default-features = false, features = ["std"] }
+libfuzzer-sys = { version = "0.4", default-features = false, features = ["link_libfuzzer"] }
+liburing = { git = "https://github.com/trunkszi/liburing-rs.git", branch = "main", default-features = false }
+
+[[bin]]
+name = "fuzz_wire_parse_roundtrip"
+path = "fuzz_targets/fuzz_wire_parse_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_table_decode"
+path = "fuzz_targets/fuzz_query_table_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hosts_and_options"
+path = "fuzz_targets/fuzz_hosts_and_options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tcp_stream_framing"
+path = "fuzz_targets/fuzz_tcp_stream_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_machine_ops"
+path = "fuzz_targets/fuzz_state_machine_ops.rs"
+test = false
+doc = false
+bench = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"

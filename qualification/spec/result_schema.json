@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cares-rs Qualification Result Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repo",
+    "suite",
+    "case_id",
+    "mode",
+    "status",
+    "duration_ms",
+    "metrics",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "repo": {
+      "type": "string",
+      "const": "cares-rs"
+    },
+    "suite": {
+      "type": "string",
+      "enum": [
+        "dns_wire_conformance",
+        "compile_abi_dualtrack",
+        "proactor_fd_timer_chaos",
+        "fuzz_san_miri_oom",
+        "resilience_failover_cache",
+        "bench_soak_tma_parity"
+      ]
+    },
+    "case_id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "quick",
+        "full"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "NEG_CAUGHT"
+      ]
+    },
+    "duration_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "metrics": {
+      "type": "object"
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}
