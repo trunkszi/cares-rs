@@ -167,6 +167,18 @@ def _probe_io_uring_sqpoll(pattern):
     return Path("/proc/sys/kernel"), token
 
 
+def _git_identity():
+    """Return (HEAD commit SHA, HEAD^{tree} SHA) for cryptographic reproducibility."""
+    head_sha = None
+    tree_sha = None
+    try:
+        head_sha = _run("git", "rev-parse", "HEAD", cwd=ledger.REPOSITORY)
+        tree_sha = _run("git", "rev-parse", "HEAD^{tree}", cwd=ledger.REPOSITORY)
+    except Unavailable:
+        pass
+    return head_sha, tree_sha
+
+
 def inspect(suites):
     """Inspect all tools required by suites without stopping at the first error."""
     specs = ledger.check_specs()
@@ -184,7 +196,13 @@ def inspect(suites):
         "coredns-image": _find_coredns_image,
         "io_uring-sqpoll": _probe_io_uring_sqpoll,
     }
-    report = {"tools": {}, "errors": []}
+    git_head_sha, git_tree_sha = _git_identity()
+    report = {
+        "git_head_sha": git_head_sha,
+        "git_tree_sha": git_tree_sha,
+        "tools": {},
+        "errors": [],
+    }
     for name, pattern in sorted(required.items()):
         entry = {"required": True, "path": None, "version": None, "error": None}
         try:

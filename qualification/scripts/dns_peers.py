@@ -445,27 +445,32 @@ def adversarial_peer(host="127.0.0.1"):
 
 
 @contextlib.contextmanager
-def fast_responder_peer(bin_path, *, mode="normal", host="127.0.0.1", work_dir=None, addr="192.0.2.55"):
+def fast_responder_peer(
+    bin_path, *, mode="normal", host="127.0.0.1", work_dir=None, addr="192.0.2.55", ttl=None
+):
     """Context manager wrapping the native fast_dns_responder binary."""
     ledger.HostNetGuard.require_loopback(host)
     work = Path(work_dir or (ledger.ROOT / "out")).resolve()
     work.mkdir(parents=True, exist_ok=True)
     ready_file = work / f"fast-dns-{mode}-{uuid.uuid4().hex[:8]}.json"
     ready_file.unlink(missing_ok=True)
+    cmd = [
+        str(bin_path),
+        "--host",
+        host,
+        "--port",
+        "0",
+        "--mode",
+        mode,
+        "--addr",
+        addr,
+        "--ready-file",
+        str(ready_file),
+    ]
+    if ttl is not None:
+        cmd.extend(["--ttl", str(ttl)])
     proc = subprocess.Popen(
-        [
-            str(bin_path),
-            "--host",
-            host,
-            "--port",
-            "0",
-            "--mode",
-            mode,
-            "--addr",
-            addr,
-            "--ready-file",
-            str(ready_file),
-        ],
+        cmd,
         env=ledger.clean_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

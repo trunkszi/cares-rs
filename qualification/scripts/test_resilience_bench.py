@@ -11,6 +11,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import compare_cross_lang  # noqa: E402
+import diff_fuzz_corpus  # noqa: E402
 import dns_peers  # noqa: E402
 import ledger  # noqa: E402
 import prepare_host  # noqa: E402
@@ -99,6 +100,7 @@ def test_bench_runner_pmu_open_loop_and_neg_control(tmp_path, monkeypatch):
 
     alloc_count = 0
     rss_kb_val = 256
+    write_uprof_csv = True
     recorded = []
 
     def fake_subproc(cmd, **_kw):
@@ -111,6 +113,11 @@ def test_bench_runner_pmu_open_loop_and_neg_control(tmp_path, monkeypatch):
             stderr = f"{cycles},,cycles:u\n{insns},,instructions:u\n{bmiss},,branch-misses:u\n"
             return _ok(json.dumps({"scale": scale, "iters": 200000 * scale, "elapsed_ns": 100000 * scale, "ns_per_op": 0.5, "checksum": 42}), stderr=stderr)
         if cmd[0].endswith("AMDuProfPcm"):
+            csv_path = Path(cmd[cmd.index("-o") + 1])
+            if write_uprof_csv:
+                csv_path.write_text("Core,IPC\n0,3.1\n", encoding="utf-8")
+            else:
+                csv_path.write_text("", encoding="utf-8")
             return _ok("ok\n")
         if cmd[0].endswith("llvm-objdump"):
             return _ok("0000000000001000 <cares_qual_hot_kernel>:\n  1000: add rax, 1\n  1004: ret\n")
@@ -192,6 +199,13 @@ def test_bench_runner_pmu_open_loop_and_neg_control(tmp_path, monkeypatch):
     )
     assert any(cmd[0].endswith("llvm-mca") for cmd in recorded)
     assert any("--target-qps" in cmd for cmd in recorded)
+    tma_report = json.loads((out / "tma_three_point.json").read_text(encoding="utf-8"))
+    assert tma_report["uprof_pcm_bytes"] > 0
+
+    # Empty uprof_pcm.csv under --strict-tools must fail loudly.
+    write_uprof_csv = False
+    assert bench_runner.main(["--mode", "quick", "--strict-tools", "--out-dir", str(tmp_path / "bench_empty_uprof")]) == 1
+    write_uprof_csv = True
 
     # Exceeding quick mode RSS delta cap (32768 KB) must fail reconciliation.
     rss_kb_val = 40000
@@ -300,3 +314,173 @@ def test_compare_cross_lang_unified_schema_and_upstream_delta(tmp_path):
     bad_report = json.loads(out_json.read_text(encoding="utf-8"))
     assert bad_report["golden_corpus_parity"]["equal"] is False
     assert bad_report["golden_corpus_parity"]["mismatches"] == 1
+
+
+def test_compare_cross_lang_interleaved_abba(tmp_path, monkeypatch):
+    monkeypatch.setattr(compare_cross_lang, "select_least_busy_physical_core", lambda sample_sec=0.1: 7)
+    monkeypatch.setattr(ledger, "heavy_lock", lambda: contextlib.nullcontext())
+    monkeypatch.setattr(ledger, "unwind_on_termination", lambda: contextlib.nullcontext())
+    responder_modes = []
+
+    @contextlib.contextmanager
+    def fake_responder(_bin, *, mode="normal", **_kw):
+        responder_modes.append(mode)
+        yield {"host": "127.0.0.1", "port": 16000 if mode == "normal" else 16001}
+
+    monkeypatch.setattr(dns_peers, "fast_responder_peer", fake_responder)
+    invocations = []
+
+    def fake_run(cmd, **_kw):
+        if "--help" in cmd:
+            return _ok("")
+        invocations.append(cmd)
+        is_rust = any("rust_driver" in part for part in cmd)
+        if "micro" in cmd:
+            assert cmd[:3] == ["taskset", "-c", "7"]
+            base = 10.0 if is_rust else 20.0
+            return _ok(
+                json.dumps(
+                    {
+                        "query_table_ns_per_op": base,
+                        "record_extract_ns_per_op": base * 1.5,
+                        "flush_unchanged_ns_per_op": base * 2.0,
+                    }
+                )
+            )
+        p50 = 8.125 if is_rust else 10.0
+        return _ok(json.dumps({"throughput_qps": 4000.0, "p50_us": p50, "p99_us": p50 * 2, "p999_us": p50 * 3}))
+
+    monkeypatch.setattr(compare_cross_lang.subprocess, "run", fake_run)
+    out_json = tmp_path / "abba.json"
+    out_md = tmp_path / "abba.md"
+    assert compare_cross_lang.main(
+        [
+            "--interleaved-abba",
+            "--cpp-driver",
+            str(tmp_path / "cpp_driver"),
+            "--rust-driver",
+            str(tmp_path / "rust_driver"),
+            "--responder",
+            str(tmp_path / "fast_dns_responder"),
+            "--mode",
+            "quick",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    ) == 0
+    assert responder_modes == ["normal", "tc-fallback"]
+    assert len(invocations) == 16
+    # Verify exact A-B-B-A ordering (cpp, rust, rust, cpp) on every 4-run group.
+    for start in range(0, 16, 4):
+        langs = ["rust" if any("rust_driver" in p for p in c) else "cpp" for c in invocations[start : start + 4]]
+        assert langs == ["cpp", "rust", "rust", "cpp"]
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["pinned_core"] == 7
+    qt = next(r for r in report["comparisons"] if r["metric"] == "query_table_ns_per_op")
+    assert qt["ratio_rs_over_cpp"] == 0.5
+    assert "Drift (rs / cpp)" in out_md.read_text(encoding="utf-8")
+
+
+def test_diff_fuzz_corpus_replay_and_empty_caa_delta(tmp_path, monkeypatch):
+    cpp_dir = tmp_path / "cpp_corpus"
+    rust_dir = tmp_path / "rust_corpus"
+    cpp_dir.mkdir()
+    rust_dir.mkdir()
+    pkt_shared = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+    pkt_caa = b"\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x01"
+    (cpp_dir / "seed_a").write_bytes(pkt_shared)
+    (rust_dir / "seed_a_dup").write_bytes(pkt_shared)
+    (rust_dir / "seed_caa").write_bytes(pkt_caa)
+
+    pkts = diff_fuzz_corpus.collect_unique_packets([cpp_dir], [rust_dir])
+    assert len(pkts) == 2
+    by_hex = {p["wire_hex"]: p["id"] for p in pkts}
+    id_shared = by_hex[pkt_shared.hex()]
+    id_caa = by_hex[pkt_caa.hex()]
+
+    inject_mismatch = False
+
+    def fake_run(cmd, *, input="", **_kw):
+        assert len(input.strip().splitlines()) == 2
+        is_cpp = "golden-batch" in cmd
+        assert is_cpp or "--mode" in cmd
+        out_lines = []
+        for line in input.strip().splitlines():
+            pid, kind, _hex = line.split()
+            if pid == id_shared:
+                summary = {
+                    "kind": kind,
+                    "parsed": True,
+                    "ares_status": "ARES_SUCCESS",
+                    "rcode": 2 if (is_cpp and inject_mismatch) else 0,
+                    "answer_count": 1,
+                    "authority_count": 0,
+                    "additional_count": 0,
+                    "truncated": False,
+                    "has_dnssec": False,
+                }
+            else:
+                if is_cpp:
+                    summary = {"kind": kind, "parsed": False, "ares_status": "ARES_EBADRESP"}
+                else:
+                    summary = {
+                        "kind": kind,
+                        "parsed": True,
+                        "ares_status": "ARES_SUCCESS",
+                        "rcode": 0,
+                        "answer_count": 1,
+                        "authority_count": 0,
+                        "additional_count": 0,
+                        "truncated": False,
+                        "has_dnssec": False,
+                        "caa_tag": "issue",
+                        "caa_value_len": 0,
+                    }
+            out_lines.append(json.dumps({"id": pid, "summary": summary}))
+        return _ok("\n".join(out_lines) + "\n")
+
+    monkeypatch.setattr(diff_fuzz_corpus.subprocess, "run", fake_run)
+    out_json = tmp_path / "diff.json"
+    out_md = tmp_path / "diff.md"
+    rc = diff_fuzz_corpus.main(
+        [
+            "--cpp-corpus-dir",
+            str(cpp_dir),
+            "--rust-corpus-dir",
+            str(rust_dir),
+            "--cpp-driver",
+            str(tmp_path / "cpp_wire"),
+            "--rust-driver",
+            str(tmp_path / "rust_wire"),
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["unique_packets"] == 2
+    assert rep["matched"] == 1
+    assert rep["documented_empty_caa_deltas"] == 1
+    assert rep["mismatches"] == 0
+
+    inject_mismatch = True
+    assert diff_fuzz_corpus.main(
+        [
+            "--cpp-corpus-dir",
+            str(cpp_dir),
+            "--rust-corpus-dir",
+            str(rust_dir),
+            "--cpp-driver",
+            str(tmp_path / "cpp_wire"),
+            "--rust-driver",
+            str(tmp_path / "rust_wire"),
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    ) == 1

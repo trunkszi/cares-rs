@@ -160,7 +160,9 @@ def _stage_tsan_manifest(stage_dir):
     return manifest
 
 
-def case_asan_lsan_ffi_suite(ctx):
+def _build_asan_driver():
+    if "asan_driver" in _BIN_CACHE and _BIN_CACHE["asan_driver"].is_file():
+        return _BIN_CACHE["asan_driver"]
     target_dir = ledger.ROOT / "target/asan"
     env = ledger.build_env(
         target_dir,
@@ -196,6 +198,12 @@ def case_asan_lsan_ffi_suite(ctx):
         check=True,
     )
     binary = target_dir / TARGET_TRIPLE / "debug/oom_tsan_driver"
+    _BIN_CACHE["asan_driver"] = binary
+    return binary
+
+
+def case_asan_lsan_ffi_suite(ctx):
+    binary = _build_asan_driver()
     with dns_peers.fast_responder_peer(_responder_bin(), mode="normal", work_dir=ctx.out_dir) as peer:
         done = subprocess.run(
             [
@@ -310,6 +318,82 @@ def case_oom_alloc_fault_injection(ctx):
     }
 
 
+def _run_miri_ub_mutant(ctx):
+    """Run a zero-dependency aliasing UB mutant under Miri and assert Miri rejects it."""
+    mutant_dir = ctx.out_dir / "miri_ub_mutant"
+    src_dir = mutant_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    manifest = mutant_dir / "Cargo.toml"
+    manifest.write_text(
+        '[workspace]\nresolver = "3"\n\n'
+        '[package]\nname = "miri-ub-mutant"\nversion = "0.0.1"\nedition = "2024"\npublish = false\n',
+        encoding="utf-8",
+    )
+    (src_dir / "lib.rs").write_text(
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[test]\n"
+        "    fn aliasing_ub_mutant() {\n"
+        "        let mut x: u32 = 1;\n"
+        "        let p1 = &mut x as *mut u32;\n"
+        "        let p2 = unsafe { &mut *p1 as *mut u32 };\n"
+        "        unsafe {\n"
+        "            *p1 = 2;\n"
+        "            *p2 = 3;\n"
+        "            let _ = *p1;\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    target_dir = mutant_dir / "target"
+    env = ledger.build_env(
+        target_dir,
+        extra={"MIRIFLAGS": "-Zmiri-strict-provenance", "CARGO_TARGET_DIR": str(target_dir)},
+        stable=False,
+    )
+    probe = subprocess.run(
+        [
+            "cargo",
+            "+nightly",
+            "miri",
+            "test",
+            "--offline",
+            "--manifest-path",
+            str(manifest),
+            "--target-dir",
+            str(target_dir),
+        ],
+        cwd=mutant_dir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=300,
+        check=False,
+    )
+    return int(probe.returncode != 0 and "Undefined Behavior:" in probe.stdout)
+
+
+def _run_asan_ub_mutant():
+    """Run the ASan heap-OOB mutant binary and assert AddressSanitizer kills it."""
+    asan_bin = _build_asan_driver()
+    probe = subprocess.run(
+        [str(asan_bin), "--mode", "neg-asan-mutant"],
+        env=ledger.clean_env({"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1"}),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    return int(probe.returncode != 0 and "AddressSanitizer:" in probe.stdout)
+
+
 def neg_corrupted_rr_or_ub_injected(ctx):
     bin_dir = ledger.build_driver("oom_tsan_driver", profile="release", target_subdir="drivers")
     done = subprocess.run(
@@ -322,9 +406,15 @@ def neg_corrupted_rr_or_ub_injected(ctx):
         check=True,
     )
     data = json.loads(done.stdout.strip().splitlines()[-1])
+    codec_caught = int(data.get("caught") == 1)
+    miri_ub_caught = _run_miri_ub_mutant(ctx)
+    asan_ub_caught = _run_asan_ub_mutant()
     return {
         "violation": data["violation"],
-        "caught": data["caught"],
+        "caught": int(codec_caught == 1 and miri_ub_caught == 1 and asan_ub_caught == 1),
+        "codec_rejected": data.get("rejected_count", 0),
+        "miri_ub_caught": miri_ub_caught,
+        "asan_ub_caught": asan_ub_caught,
     }
 
 

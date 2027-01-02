@@ -146,6 +146,10 @@ def neg_stale_cqe_or_reentrant_drive_accepted(ctx):
     return {
         "violation": data["violation"],
         "caught": data["caught"],
+        "baseline_accepted": data["baseline_accepted"],
+        "forged_cqe_rejected": data["forged_cqe_rejected"],
+        "reentrant_rejected": data["reentrant_rejected"],
+        "mutants_rejected": data["mutants_rejected"],
     }
 
 

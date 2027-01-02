@@ -6,6 +6,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::{
     fs,
+    io::{self, BufRead},
     net::{Ipv4Addr, Ipv6Addr, UdpSocket},
     path::PathBuf,
     process::ExitCode,
@@ -13,12 +14,17 @@ use std::{
 };
 
 use cares::{
-    AresStatus, DnsRecord, DnsRecordType, DnsSection, Resolver, ResolverOptions,
+    AresStatus, DnsRecordType, DnsSection, Resolver, ResolverOptions,
     options::ResolverFlags,
-    record_rr::{ARecord, AaaaRecord, CaaRecord},
-    types::{DnsFlags, DnsRcode},
+    record_rr::{AaaaRecord, CaaRecord},
+    types::DnsFlags,
 };
-use cares_qualification::{evaluate_golden_corpus, make_proactor};
+use cares_qualification::{
+    CorpusCaseSummary, emit_json, evaluate_golden_corpus, make_proactor, summarize_wire_packet,
+    wire_helpers::{
+        encode_a_query_wire, opts_with, query_once, servers_csv, validate_dns_response,
+    },
+};
 use clap::{Parser, ValueEnum};
 use liburing::SubsystemId;
 use serde::Serialize;
@@ -26,6 +32,7 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
     Corpus,
+    BatchStdin,
     Dnsmasq,
     Coredns,
     Adversarial,
@@ -58,107 +65,6 @@ struct Args {
 
 fn subsystem(id: u8) -> Result<SubsystemId, String> {
     SubsystemId::new(id).ok_or_else(|| format!("invalid subsystem id {id}"))
-}
-
-fn servers_csv(host: &str, udp_port: u16, tcp_port: u16) -> String {
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    if tcp_port != 0 && tcp_port != udp_port {
-        format!("dns://{formatted_host}:{udp_port}?tcpport={tcp_port}")
-    } else {
-        format!("{formatted_host}:{udp_port}")
-    }
-}
-
-/// Shared response-authenticity gate used by both positive conformance checks and negative
-/// controls.
-fn validate_dns_response(
-    expected_txid: Option<u16>,
-    expected_qname: &str,
-    expected_ip: Ipv4Addr,
-    wire: &[u8],
-) -> Result<(), &'static str> {
-    let rec = DnsRecord::parse_wire(wire).map_err(|_| "parse_error")?;
-    if let Some(txid) = expected_txid
-        && rec.id() != txid
-    {
-        return Err("txid_mismatch");
-    }
-    if rec.rcode().ok() != Some(DnsRcode::NoError) {
-        return Err("rcode_error");
-    }
-    let q = rec.question(0).map_err(|_| "missing_question")?;
-    if !q
-        .name
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case(expected_qname.trim_end_matches('.'))
-    {
-        return Err("qname_mismatch");
-    }
-    let addrs = rec
-        .records::<ARecord>(DnsSection::Answer)
-        .map_err(|_| "a_extract_error")?;
-    if !addrs.iter().any(|item| item.address == expected_ip) {
-        return Err("ip_mismatch");
-    }
-    Ok(())
-}
-
-fn encode_a_query_wire(txid: u16, qname: &str) -> Vec<u8> {
-    let mut wire = Vec::with_capacity(64);
-    wire.extend_from_slice(&txid.to_be_bytes());
-    wire.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    for label in qname.trim_end_matches('.').split('.') {
-        wire.push(label.len() as u8);
-        wire.extend_from_slice(label.as_bytes());
-    }
-    wire.push(0);
-    wire.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
-    wire
-}
-
-fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
-    println!(
-        "{}",
-        sonic_rs::to_string(value).map_err(|err| format!("json: {err}"))?
-    );
-    Ok(())
-}
-
-fn opts_with(timeout_ms: u64, tcp: bool, dns0x20: bool) -> Result<ResolverOptions, String> {
-    let mut b = ResolverOptions::builder()
-        .tries(1)
-        .timeout(Duration::from_millis(timeout_ms))
-        .query_cache_ttl(Duration::ZERO);
-    if tcp {
-        b = b.use_tcp(true);
-    }
-    if dns0x20 {
-        b = b.dns0x20(true);
-    }
-    b.build().map_err(|err| format!("opts: {err}"))
-}
-
-fn query_once(
-    servers: &str,
-    options: ResolverOptions,
-    name: &str,
-    rr_type: DnsRecordType,
-    timeout: Duration,
-) -> Result<DnsRecord, cares::AresError> {
-    let Ok(mut proactor) = make_proactor(64, false) else {
-        return Err(cares::AresError::invalid_input("proactor init failed"));
-    };
-    let Ok(id) = subsystem(1) else {
-        return Err(cares::AresError::invalid_input("subsystem id"));
-    };
-    let mut resolver = Resolver::new(id, options, servers, 4)?;
-    let result = resolver.resolve(&mut proactor, name, rr_type, timeout);
-    let _ = proactor.shutdown_with(&mut resolver).ok();
-    result
 }
 
 #[derive(Serialize)]
@@ -749,6 +655,34 @@ fn run_neg_ignore_tc(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct BatchLineOutput<'a> {
+    id: &'a str,
+    summary: CorpusCaseSummary,
+}
+
+fn run_batch_stdin() -> Result<(), String> {
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|err| format!("stdin read: {err}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let id = parts
+            .next()
+            .ok_or_else(|| String::from("batch-stdin missing id"))?;
+        let kind = parts
+            .next()
+            .ok_or_else(|| format!("batch-stdin {id}: missing kind"))?;
+        let wire_hex = parts.next().unwrap_or("");
+        let summary = summarize_wire_packet(kind, wire_hex);
+        emit_json(&BatchLineOutput { id, summary })?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let mode = if args.neg_spoof {
@@ -760,6 +694,7 @@ fn main() -> ExitCode {
     };
     let result = match mode {
         Mode::Corpus => run_corpus(&args),
+        Mode::BatchStdin => run_batch_stdin(),
         Mode::Dnsmasq => run_dnsmasq(&args),
         Mode::Coredns => run_coredns(&args),
         Mode::Adversarial => run_adversarial(&args),

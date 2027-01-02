@@ -103,7 +103,10 @@
       "proactor_fd_timer_chaos.neg_stale_cqe_or_reentrant_drive_accepted": {
         "violation": "stale_cqe_or_reentrant_drive_violation",
         "metrics": {
-          "caught": 1
+          "caught": 1,
+          "baseline_accepted": 1,
+          "reentrant_rejected": 1,
+          "mutants_rejected": 2
         }
       }
     }
@@ -221,7 +224,9 @@
       "fuzz_san_miri_oom.neg_corrupted_rr_or_ub_injected": {
         "violation": "corrupted_rr_or_ub_detected",
         "metrics": {
-          "caught": 1
+          "caught": 1,
+          "miri_ub_caught": 1,
+          "asan_ub_caught": 1
         }
       }
     }
