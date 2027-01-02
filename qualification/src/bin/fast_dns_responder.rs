@@ -46,6 +46,8 @@ struct Args {
     mode: Mode,
     #[arg(long, default_value = "192.0.2.55")]
     addr: Ipv4Addr,
+    #[arg(long, default_value_t = 60)]
+    ttl: u32,
     #[arg(long)]
     ready_file: Option<PathBuf>,
 }
@@ -124,6 +126,7 @@ fn build_reply(
     req: &[u8],
     out: &mut [u8; 512],
     addr: Ipv4Addr,
+    ttl: u32,
     truncated: bool,
     servfail: bool,
 ) -> Option<usize> {
@@ -158,7 +161,7 @@ fn build_reply(
     out[pos + 1] = 0x0c;
     out[pos + 2..pos + 4].copy_from_slice(&qtype.to_be_bytes());
     out[pos + 4..pos + 6].copy_from_slice(&qclass.to_be_bytes());
-    out[pos + 6..pos + 10].copy_from_slice(&60u32.to_be_bytes());
+    out[pos + 6..pos + 10].copy_from_slice(&ttl.to_be_bytes());
     pos += 10;
 
     match qtype {
@@ -211,7 +214,7 @@ fn build_reply(
     Some(pos)
 }
 
-fn udp_loop(socket: UdpSocket, mode: Mode, addr: Ipv4Addr, counters: Arc<Counters>) {
+fn udp_loop(socket: UdpSocket, mode: Mode, addr: Ipv4Addr, ttl: u32, counters: Arc<Counters>) {
     drop(socket.set_read_timeout(Some(Duration::from_millis(50))));
     let mut req = [0u8; 512];
     let mut resp = [0u8; 512];
@@ -232,13 +235,20 @@ fn udp_loop(socket: UdpSocket, mode: Mode, addr: Ipv4Addr, counters: Arc<Counter
             Mode::Mixed => seq.is_multiple_of(8),
         };
         let servfail = mode == Mode::Servfail;
-        if let Some(reply_len) = build_reply(&req[..len], &mut resp, addr, truncated, servfail) {
+        if let Some(reply_len) = build_reply(&req[..len], &mut resp, addr, ttl, truncated, servfail)
+        {
             drop(socket.send_to(&resp[..reply_len], peer));
         }
     }
 }
 
-fn serve_tcp_client(mut stream: TcpStream, mode: Mode, addr: Ipv4Addr, counters: &Counters) {
+fn serve_tcp_client(
+    mut stream: TcpStream,
+    mode: Mode,
+    addr: Ipv4Addr,
+    ttl: u32,
+    counters: &Counters,
+) {
     drop(stream.set_nodelay(true));
     drop(stream.set_read_timeout(Some(Duration::from_millis(50))));
     let mut req = [0u8; 512];
@@ -262,7 +272,8 @@ fn serve_tcp_client(mut stream: TcpStream, mode: Mode, addr: Ipv4Addr, counters:
         }
         counters.tcp_queries.fetch_add(1, Ordering::Relaxed);
         let servfail = mode == Mode::Servfail;
-        if let Some(reply_len) = build_reply(&req[..msg_len], &mut resp, addr, false, servfail) {
+        if let Some(reply_len) = build_reply(&req[..msg_len], &mut resp, addr, ttl, false, servfail)
+        {
             frame[0..2].copy_from_slice(&(reply_len as u16).to_be_bytes());
             frame[2..2 + reply_len].copy_from_slice(&resp[..reply_len]);
             if stream.write_all(&frame[..2 + reply_len]).is_err() {
@@ -272,7 +283,7 @@ fn serve_tcp_client(mut stream: TcpStream, mode: Mode, addr: Ipv4Addr, counters:
     }
 }
 
-fn tcp_loop(listener: TcpListener, mode: Mode, addr: Ipv4Addr, counters: Arc<Counters>) {
+fn tcp_loop(listener: TcpListener, mode: Mode, addr: Ipv4Addr, ttl: u32, counters: Arc<Counters>) {
     drop(listener.set_nonblocking(true));
     let mut pfd = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -289,7 +300,7 @@ fn tcp_loop(listener: TcpListener, mode: Mode, addr: Ipv4Addr, counters: Arc<Cou
             Ok((stream, _peer)) => {
                 let c = Arc::clone(&counters);
                 drop(thread::spawn(move || {
-                    serve_tcp_client(stream, mode, addr, &c)
+                    serve_tcp_client(stream, mode, addr, ttl, &c)
                 }));
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
@@ -332,8 +343,9 @@ fn main() -> ExitCode {
     let tcp_counters = Arc::clone(&counters);
     let mode = args.mode;
     let addr = args.addr;
-    let udp_handle = thread::spawn(move || udp_loop(udp, mode, addr, udp_counters));
-    let tcp_handle = thread::spawn(move || tcp_loop(tcp, mode, addr, tcp_counters));
+    let ttl = args.ttl;
+    let udp_handle = thread::spawn(move || udp_loop(udp, mode, addr, ttl, udp_counters));
+    let tcp_handle = thread::spawn(move || tcp_loop(tcp, mode, addr, ttl, tcp_counters));
     drop(udp_handle.join());
     drop(tcp_handle.join());
     println!(

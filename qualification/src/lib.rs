@@ -1,5 +1,8 @@
 //! Shared runtime helpers and canonical golden-corpus evaluator for qualification drivers.
 
+pub mod chaos_helpers;
+pub mod wire_helpers;
+
 use std::{
     collections::BTreeMap,
     ffi::CStr,
@@ -342,20 +345,23 @@ fn normalize_domain(raw: String) -> String {
     }
 }
 
-fn is_dnssec_rr(ty: DnsRecordType) -> bool {
-    matches!(
-        ty,
-        DnsRecordType::DS
-            | DnsRecordType::RRSIG
-            | DnsRecordType::NSEC
-            | DnsRecordType::DNSKEY
-            | DnsRecordType::NSEC3
-            | DnsRecordType::NSEC3PARAM
-            | DnsRecordType::RawRr
-    )
+fn is_dnssec_rr(rr_ptr: *const cares_sys::ares_dns_rr_t, ty: DnsRecordType) -> bool {
+    let wire_type = if ty == DnsRecordType::RawRr {
+        // SAFETY: `rr_ptr` points to a live `ARES_REC_TYPE_RAW_RR` record whose
+        // `ARES_RR_RAW_RR_TYPE` holds the u16 wire type.
+        u32::from(unsafe {
+            cares_sys::ares_dns_rr_get_u16(
+                rr_ptr,
+                cares_sys::ares_dns_rr_key_t::ARES_RR_RAW_RR_TYPE,
+            )
+        })
+    } else {
+        ty.as_raw()
+    };
+    matches!(wire_type, 43 | 46 | 47 | 48 | 50 | 51)
 }
 
-fn summarize_valid_record(record: &DnsRecord) -> Result<CorpusCaseSummary, String> {
+fn summarize_valid_record(kind: &str, record: &DnsRecord) -> Result<CorpusCaseSummary, String> {
     let rcode = record
         .rcode()
         .map_err(|err| format!("rcode decode failed: {err}"))?
@@ -439,14 +445,14 @@ fn summarize_valid_record(record: &DnsRecord) -> Result<CorpusCaseSummary, Strin
             let ty = rr
                 .record_type()
                 .map_err(|err| format!("rr type failed: {err}"))?;
-            if is_dnssec_rr(ty) {
+            if is_dnssec_rr(rr.as_ptr(), ty) {
                 has_dnssec = true;
             }
         }
     }
 
     Ok(CorpusCaseSummary {
-        kind: String::from("valid"),
+        kind: kind.to_owned(),
         parsed: true,
         ares_status: String::from("ARES_SUCCESS"),
         rcode: Some(rcode),
@@ -693,7 +699,7 @@ pub fn evaluate_golden_corpus(path: &Path) -> Result<CorpusSummary, String> {
                 .errors
                 .push(format!("{}: write_wire roundtrip failed", case.id));
         }
-        match summarize_valid_record(&parsed) {
+        match summarize_valid_record("valid", &parsed) {
             Ok(case_summary) => {
                 if let Err(err) = check_expected(&case.id, &case_summary, &case.expected) {
                     summary.mismatches += 1;
@@ -714,4 +720,31 @@ pub fn evaluate_golden_corpus(path: &Path) -> Result<CorpusSummary, String> {
         }
     }
     Ok(summary)
+}
+
+/// Parses and summarizes one hex-encoded DNS wire packet using the canonical parity schema.
+pub fn summarize_wire_packet(kind: &str, wire_hex: &str) -> CorpusCaseSummary {
+    let Ok(wire) = hex_decode(wire_hex) else {
+        return CorpusCaseSummary::unparsed(kind, "ARES_EBADRESP");
+    };
+    match DnsRecord::parse_wire(&wire) {
+        Ok(parsed) => summarize_valid_record(kind, &parsed)
+            .unwrap_or_else(|_| CorpusCaseSummary::unparsed(kind, "ARES_EBADRESP")),
+        Err(err) => {
+            let st = err
+                .status()
+                .map(ares_status_name)
+                .unwrap_or("ARES_EBADRESP");
+            CorpusCaseSummary::unparsed(kind, st)
+        }
+    }
+}
+
+/// Serializes `value` as a single-line JSON object to stdout.
+pub fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        sonic_rs::to_string(value).map_err(|err| format!("json: {err}"))?
+    );
+    Ok(())
 }

@@ -8,19 +8,22 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::{
     cell::{Cell, RefCell},
     net::{Ipv4Addr, UdpSocket},
-    os::unix::net::UnixStream,
     process::ExitCode,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use cares::{
-    AresError, AresStatus, DnsRecordType, DnsSection, Resolver, ResolverOptions,
-    callbacks::CallbackState,
-    error::ErrorKind,
-    socket_bridge::{ReadinessSink, SharedChannelState, SocketInterest},
+    AresError, AresStatus, DnsRecordType, Resolver, callbacks::CallbackState, error::ErrorKind,
+    socket_bridge::SharedChannelState,
 };
-use cares_qualification::{drive_until, make_proactor, open_fd_count};
+use cares_qualification::{
+    chaos_helpers::{
+        PanickingSink, base_options, drive_shared_pair, run_emfile_probe, sub_id as sub,
+        verify_cqe_reentrancy_gate,
+    },
+    drive_until, emit_json, make_proactor, open_fd_count,
+};
 use clap::{Parser, ValueEnum};
 use liburing::{
     Completion, CompletionDispatcher, Proactor, ProactorConfig, SubmissionContext, SubsystemId,
@@ -58,27 +61,6 @@ struct Args {
     neg_fd_leak: bool,
     #[arg(long, default_value_t = false)]
     neg_stale_cqe: bool,
-}
-
-fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
-    println!(
-        "{}",
-        sonic_rs::to_string(value).map_err(|err| format!("json: {err}"))?
-    );
-    Ok(())
-}
-
-fn sub(id: u8) -> Result<SubsystemId, String> {
-    SubsystemId::new(id).ok_or_else(|| format!("invalid subsystem {id}"))
-}
-
-fn base_options(timeout_ms: u64) -> Result<ResolverOptions, String> {
-    ResolverOptions::builder()
-        .tries(1)
-        .timeout(Duration::from_millis(timeout_ms))
-        .query_cache_ttl(Duration::ZERO)
-        .build()
-        .map_err(|err| format!("options: {err}"))
 }
 
 #[derive(Serialize)]
@@ -173,83 +155,6 @@ struct FdAbaMetrics {
     forged_cqe_rejected: usize,
     fd_delta: isize,
     failures: usize,
-}
-
-fn run_emfile_probe(csv: &str) -> Result<usize, String> {
-    let mut old_limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `old_limit` is writable storage for `getrlimit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old_limit) } != 0 {
-        return Err(format!(
-            "getrlimit failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut proactor = make_proactor(64, false)?;
-    let mut resolver = Resolver::new(sub(1)?, base_options(1000)?, csv, 4)
-        .map_err(|err| format!("emfile resolver init: {err}"))?;
-    // First query establishes a live socket before tightening RLIMIT_NOFILE.
-    let first = resolver
-        .resolve(
-            &mut proactor,
-            "pre.emfile.test",
-            DnsRecordType::A,
-            Duration::from_secs(3),
-        )
-        .map_err(|err| format!("pre-emfile resolve: {err}"))?;
-    if first.rr_count(DnsSection::Answer) == 0 {
-        return Err(String::from("pre-emfile empty answer"));
-    }
-
-    let current_fds = open_fd_count()? as libc::rlim_t;
-    let tight_limit = libc::rlimit {
-        rlim_cur: current_fds.saturating_add(2).min(old_limit.rlim_cur),
-        rlim_max: old_limit.rlim_max,
-    };
-    // SAFETY: `tight_limit` lowers only `rlim_cur` while preserving `rlim_max`.
-    let tightened = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &tight_limit) } == 0;
-    let mut saw_emfile = false;
-    if tightened {
-        let mut fillers = Vec::new();
-        for _ in 0..8 {
-            match UnixStream::pair() {
-                Ok(pair) => fillers.push(pair),
-                Err(_) => {
-                    saw_emfile = true;
-                    break;
-                }
-            }
-        }
-        let state = SharedChannelState::new();
-        if state
-            .open_socket(libc::AF_INET, libc::SOCK_DGRAM, 0)
-            .is_err()
-        {
-            saw_emfile = true;
-        }
-        drop(state);
-        drop(fillers);
-        // SAFETY: restoring the exact prior `rlim_cur <= rlim_max` always succeeds.
-        unsafe {
-            libc::setrlimit(libc::RLIMIT_NOFILE, &old_limit);
-        }
-    }
-    // Verify existing resolver remains completely healthy after EMFILE pressure.
-    let post = resolver
-        .resolve(
-            &mut proactor,
-            "post.emfile.test",
-            DnsRecordType::A,
-            Duration::from_secs(3),
-        )
-        .map_err(|err| format!("post-emfile resolve: {err}"))?;
-    let _ = proactor.shutdown_with(&mut resolver).ok();
-    if post.rr_count(DnsSection::Answer) == 0 {
-        return Err(String::from("post-emfile empty answer"));
-    }
-    Ok(usize::from(saw_emfile))
 }
 
 fn run_fd_aba(args: &Args) -> Result<(), String> {
@@ -460,16 +365,6 @@ fn run_timer_backpressure(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-struct PanickingSink;
-
-impl ReadinessSink for PanickingSink {
-    fn update_interest(&self, _fd: libc::c_int, _interest: SocketInterest) {
-        panic!("injected readiness sink panic");
-    }
-
-    fn remove_interest(&self, _fd: libc::c_int) {}
-}
-
 #[derive(Serialize)]
 struct SharedReentrancyMetrics {
     shared_resolvers_passed: usize,
@@ -553,24 +448,14 @@ fn run_shared_reentrancy(args: &Args) -> Result<(), String> {
         .map_err(|err| format!("r2 submit 1: {err}"))?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while (!r1_reentrant_ok.get() || r2_ok.get() < 1) && Instant::now() < deadline {
-        r1_cell
-            .borrow_mut()
-            .flush(&mut ring)
-            .map_err(|err| format!("r1 flush: {err}"))?;
-        r2.flush(&mut ring)
-            .map_err(|err| format!("r2 flush: {err}"))?;
-        let mut dispatch = |completion: Completion, submissions: &mut SubmissionContext<'_>| {
-            if completion.operation_id.subsystem_id() == id1 {
-                r1_cell.borrow_mut().dispatch(completion, submissions)
-            } else {
-                r2.dispatch(completion, submissions)
-            }
-        };
-        ring.wait_completions(1, Some(Duration::from_millis(20)), &mut dispatch)
-            .map_err(|err| format!("shared wait: {err}"))?;
-    }
+    drive_shared_pair(
+        &mut ring,
+        id1,
+        &r1_cell,
+        &mut r2,
+        Instant::now() + Duration::from_secs(5),
+        || r1_reentrant_ok.get() && r2_ok.get() >= 1,
+    )?;
 
     // Gracefully shut down R1 while R2 submits and completes a follow-up query on the same ring.
     r1_cell
@@ -586,24 +471,14 @@ fn run_shared_reentrancy(args: &Args) -> Result<(), String> {
         })
         .map_err(|err| format!("r2 submit 2: {err}"))?;
     }
-    let deadline2 = Instant::now() + Duration::from_secs(5);
-    while (r1_cell.borrow().has_pending_io() || r2_ok.get() < 2) && Instant::now() < deadline2 {
-        r1_cell
-            .borrow_mut()
-            .flush(&mut ring)
-            .map_err(|err| format!("r1 drain flush: {err}"))?;
-        r2.flush(&mut ring)
-            .map_err(|err| format!("r2 flush 2: {err}"))?;
-        let mut dispatch = |completion: Completion, submissions: &mut SubmissionContext<'_>| {
-            if completion.operation_id.subsystem_id() == id1 {
-                r1_cell.borrow_mut().dispatch(completion, submissions)
-            } else {
-                r2.dispatch(completion, submissions)
-            }
-        };
-        ring.wait_completions(1, Some(Duration::from_millis(20)), &mut dispatch)
-            .map_err(|err| format!("shared drain wait: {err}"))?;
-    }
+    drive_shared_pair(
+        &mut ring,
+        id1,
+        &r1_cell,
+        &mut r2,
+        Instant::now() + Duration::from_secs(5),
+        || !r1_cell.borrow().has_pending_io() && r2_ok.get() >= 2,
+    )?;
     r2.begin_shutdown(&mut ring)
         .map_err(|err| format!("r2 begin_shutdown: {err}"))?;
     let deadline3 = Instant::now() + Duration::from_secs(5);
@@ -718,6 +593,10 @@ fn run_neg_fd_leak() -> Result<(), String> {
 #[derive(Serialize)]
 struct NegStaleCqeMetrics {
     caught: usize,
+    baseline_accepted: usize,
+    forged_cqe_rejected: usize,
+    reentrant_rejected: usize,
+    mutants_rejected: usize,
     violation: &'static str,
 }
 
@@ -727,46 +606,84 @@ fn run_neg_stale_cqe(args: &Args) -> Result<(), String> {
     }
     let csv = format!("{}:{}", args.host, args.port);
     let mut ring = make_proactor(32, false)?;
-    let mut resolver = Resolver::new(sub(1)?, base_options(1000)?, &csv, 2)
-        .map_err(|err| format!("stale cqe resolver: {err}"))?;
-    let done = Rc::new(Cell::new(false));
-    let cap = Rc::clone(&done);
-    resolver
-        .submit_query("stale.cqe.test", DnsRecordType::A, move |_, outcome| {
-            if outcome.status == AresStatus::Success {
-                cap.set(true);
-            }
-        })
-        .map_err(|err| format!("stale cqe submit: {err}"))?;
-    let mut caught = 0usize;
+    let r_cell = Rc::new(RefCell::new(
+        Resolver::new(sub(1)?, base_options(1000)?, &csv, 2)
+            .map_err(|err| format!("stale cqe resolver: {err}"))?,
+    ));
+    let baseline_done = Rc::new(Cell::new(false));
+    let reentrant_blocked = Rc::new(Cell::new(false));
+    {
+        let done_cap = Rc::clone(&baseline_done);
+        let reent_cap = Rc::clone(&reentrant_blocked);
+        let r_ref = Rc::clone(&r_cell);
+        r_cell
+            .borrow_mut()
+            .submit_query("stale.cqe.test", DnsRecordType::A, move |_, outcome| {
+                // Attempting reentrant &mut Resolver access for resolve() inside callback must
+                // fail.
+                if r_ref.try_borrow_mut().is_err() {
+                    reent_cap.set(true);
+                }
+                if outcome.status == AresStatus::Success {
+                    done_cap.set(true);
+                }
+            })
+            .map_err(|err| format!("stale cqe submit: {err}"))?;
+    }
+    let mut forged_rejected = false;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !done.get() && Instant::now() < deadline {
-        resolver
+    while !baseline_done.get() && Instant::now() < deadline {
+        r_cell
+            .borrow_mut()
             .flush(&mut ring)
             .map_err(|err| format!("flush: {err}"))?;
         let mut dispatch = |completion: Completion, submissions: &mut SubmissionContext<'_>| {
-            if caught == 0 {
+            let mut r = r_cell.borrow_mut();
+            if !forged_rejected {
                 let wrong_sub =
                     liburing::OperationId::pack(SubsystemId(9), liburing::OperationPayload(1));
                 let forged = Completion {
                     operation_id: wrong_sub,
                     ..completion
                 };
-                if resolver.dispatch(forged, submissions).is_err() {
-                    caught = 1;
+                if r.dispatch(forged, submissions).is_err() {
+                    forged_rejected = true;
                 }
             }
-            resolver.dispatch(completion, submissions)
+            r.dispatch(completion, submissions)
         };
         ring.wait_completions(1, Some(Duration::from_millis(20)), &mut dispatch)
             .map_err(|err| format!("wait: {err}"))?;
     }
-    let _ = ring.shutdown_with(&mut resolver).ok();
+    let _ = ring.shutdown_with(&mut *r_cell.borrow_mut()).ok();
+
+    let base_ok = baseline_done.get();
+    let reent_ok =
+        reentrant_blocked.get() && AresError::ReentrantDriveForbidden.kind() == ErrorKind::Fatal;
+    let baseline_gate_ok = verify_cqe_reentrancy_gate(base_ok, !forged_rejected, !reent_ok).is_ok();
+    let mut mutants_rejected = 0usize;
+    if verify_cqe_reentrancy_gate(true, true, false) == Err("stale_cqe_accepted") {
+        mutants_rejected += 1;
+    }
+    if verify_cqe_reentrancy_gate(true, false, true) == Err("reentrant_drive_accepted") {
+        mutants_rejected += 1;
+    }
+    let caught = usize::from(baseline_gate_ok && mutants_rejected == 2);
     let metrics = NegStaleCqeMetrics {
         caught,
+        baseline_accepted: usize::from(base_ok),
+        forged_cqe_rejected: usize::from(forged_rejected),
+        reentrant_rejected: usize::from(reent_ok),
+        mutants_rejected,
         violation: "stale_cqe_or_reentrant_drive_violation",
     };
-    emit_json(&metrics)
+    emit_json(&metrics)?;
+    if caught == 0 {
+        return Err(String::from(
+            "neg-stale-cqe failed to verify baseline + both mutant rejections",
+        ));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

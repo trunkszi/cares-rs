@@ -8,6 +8,7 @@ use std::{
     cell::Cell,
     ffi::c_void,
     fs,
+    hint::black_box,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     process::ExitCode,
@@ -39,6 +40,7 @@ enum Mode {
     Tsan,
     Asan,
     NegCorruptedRr,
+    NegAsanMutant,
 }
 
 #[derive(Parser, Debug)]
@@ -630,6 +632,25 @@ fn run_neg_corrupted_rr() -> Result<(), String> {
     Ok(())
 }
 
+fn run_neg_asan_mutant() -> Result<(), String> {
+    // Deliberate 1-byte heap-buffer-overflow read+write used exclusively by the ASan negative
+    // control to prove AddressSanitizer terminates on genuine out-of-bounds heap memory accesses.
+    let mut boxed = black_box(Box::new([0x5au8; 8]));
+    let base = boxed.as_mut_ptr();
+    // SAFETY: intentional OOB negative-control mutant executed solely under ASan instrumentation.
+    let oob = unsafe {
+        let ptr = black_box(base).add(8);
+        let prev = ptr::read_volatile(ptr);
+        ptr::write_volatile(ptr, prev ^ 0xff);
+        prev
+    };
+    black_box(oob);
+    drop(black_box(boxed));
+    Err(String::from(
+        "neg-asan-mutant unexpectedly survived without AddressSanitizer abort",
+    ))
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = match args.mode {
@@ -637,6 +658,7 @@ fn main() -> ExitCode {
         Mode::Tsan => run_tsan(&args),
         Mode::Asan => run_asan(&args),
         Mode::NegCorruptedRr => run_neg_corrupted_rr(),
+        Mode::NegAsanMutant => run_neg_asan_mutant(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

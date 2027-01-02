@@ -179,6 +179,7 @@ def _collect_tma_three_point(ctx, base_iters):
     # Run AMDuProfPcm pinned to the same physical core and persist CSV.
     uprof_path, _ = prepare_host.find_tool("AMDuProfPcm", r"AMDuProfPcm Version [0-9]+\.[0-9]+")
     uprof_csv = ctx.out_dir / "uprof_pcm.csv"
+    uprof_csv.unlink(missing_ok=True)
     uprof_probe = subprocess.run(
         [
             str(uprof_path),
@@ -208,8 +209,12 @@ def _collect_tma_three_point(ctx, base_iters):
         timeout=180,
         check=False,
     )
-    if ctx.strict_tools and uprof_probe.returncode != 0:
-        raise RuntimeError(f"AMDuProfPcm failed (rc={uprof_probe.returncode}): {uprof_probe.stderr[-300:]}")
+    uprof_bytes = uprof_csv.stat().st_size if uprof_csv.is_file() else 0
+    if ctx.strict_tools and (uprof_probe.returncode != 0 or uprof_bytes <= 0):
+        raise RuntimeError(
+            f"AMDuProfPcm failed or wrote empty CSV (rc={uprof_probe.returncode}, bytes={uprof_bytes}): "
+            f"{uprof_probe.stderr[-300:]}"
+        )
 
     mca_info = _run_static_mca_audit(ctx, driver)
     report = {
@@ -222,6 +227,7 @@ def _collect_tma_three_point(ctx, base_iters):
         "three_point_linearity_pct": round(linearity_pct, 3),
         "uprof_exit": uprof_probe.returncode,
         "uprof_csv": str(uprof_csv),
+        "uprof_pcm_bytes": uprof_bytes,
         "mca": mca_info,
     }
     ledger.write_text(ctx.out_dir / "tma_three_point.json", json.dumps(report, indent=2) + "\n")
@@ -266,9 +272,9 @@ def case_e2e_udp_event_driven(ctx):
     return {
         "samples": data["samples"],
         "throughput_qps": round(data["throughput_qps"], 2),
-        "p50_us": round(data["p50_us"], 2),
-        "p99_us": round(data["p99_us"], 2),
-        "p999_us": round(data["p999_us"], 2),
+        "p50_us": round(data["p50_us"], 3),
+        "p99_us": round(data["p99_us"], 3),
+        "p999_us": round(data["p999_us"], 3),
         "errors": data["errors"],
     }
 
@@ -293,9 +299,9 @@ def case_e2e_udp_sqpoll(ctx):
     return {
         "samples": data["samples"],
         "throughput_qps": round(data["throughput_qps"], 2),
-        "p50_us": round(data["p50_us"], 2),
-        "p99_us": round(data["p99_us"], 2),
-        "p999_us": round(data["p999_us"], 2),
+        "p50_us": round(data["p50_us"], 3),
+        "p99_us": round(data["p99_us"], 3),
+        "p999_us": round(data["p999_us"], 3),
         "wait_calls": data["wait_calls"],
         "errors": data["errors"],
     }
@@ -321,9 +327,9 @@ def case_e2e_tcp_fallback(ctx):
     return {
         "samples": data["samples"],
         "throughput_qps": round(data["throughput_qps"], 2),
-        "p50_us": round(data["p50_us"], 2),
-        "p99_us": round(data["p99_us"], 2),
-        "p999_us": round(data["p999_us"], 2),
+        "p50_us": round(data["p50_us"], 3),
+        "p99_us": round(data["p99_us"], 3),
+        "p999_us": round(data["p999_us"], 3),
         "errors": data["errors"],
     }
 
@@ -347,8 +353,8 @@ def case_mixed_soak(ctx):
         "duration_sec": round(data["duration_sec"], 3),
         "queries_completed": data["queries_completed"],
         "throughput_qps": round(data["throughput_qps"], 2),
-        "p50_us": round(data["p50_us"], 2),
-        "p99_us": round(data["p99_us"], 2),
+        "p50_us": round(data["p50_us"], 3),
+        "p99_us": round(data["p99_us"], 3),
         "fd_delta": data["fd_delta"],
         "rss_delta_kb": data["rss_delta_kb"],
         "errors": data["errors"],

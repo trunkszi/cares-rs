@@ -229,6 +229,10 @@ def test_prepare_host_and_run_orchestration(tmp_path, monkeypatch):
     assert found_path == fake_dnsmasq
     assert version == "Dnsmasq version 2.91"
 
+    head_sha, tree_sha = prepare_host._git_identity()
+    assert head_sha and len(head_sha) == 40
+    assert tree_sha and len(tree_sha) == 40
+
     monkeypatch.setattr(
         prepare_host,
         "inspect",

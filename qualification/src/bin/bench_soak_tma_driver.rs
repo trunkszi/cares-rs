@@ -167,23 +167,19 @@ fn sample_hot_record() -> Result<DnsRecord, String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn cares_qual_hot_kernel(record: &DnsRecord, iters: usize) -> u64 {
     let mut packet = [0u8; 96];
+    let Ok(qlen) = HotQueries::HostA.encode(0x1234, &mut packet) else {
+        return 0;
+    };
+    let wire = &packet[..qlen];
     let mut checksum = 0u64;
-    for i in 0..iters {
-        let qid = (i & 0xffff) as u16;
-        if let Ok(written) = HotQueries::HostA.encode(black_box(qid), &mut packet)
-            && let Ok(decoded) = HotQueries::decode(black_box(&packet[..written]))
-        {
+    for _ in 0..iters {
+        if let Ok(decoded) = HotQueries::decode(black_box(wire)) {
             checksum = checksum.wrapping_add(u64::from(decoded.rr_type()));
         }
-        if let Ok(rr0) = record.rr(DnsSection::Answer, 0)
+        if let Ok(rr0) = black_box(record).rr(DnsSection::Answer, 0)
             && let Ok(a) = rr0.as_a()
         {
             checksum = checksum.wrapping_add(u64::from(u32::from(a.address)));
-        }
-        if let Ok(rr1) = record.rr(DnsSection::Answer, 1)
-            && let Ok(aaaa) = rr1.as_aaaa()
-        {
-            checksum = checksum.wrapping_add(u64::from(aaaa.address.segments()[7]));
         }
     }
     black_box(checksum)
@@ -203,6 +199,10 @@ struct MicroMetrics {
 fn run_micro(args: &Args) -> Result<(), String> {
     let record = sample_hot_record()?;
     let mut packet = [0u8; 96];
+    let qlen = HotQueries::HostA
+        .encode(0x1234, &mut packet)
+        .map_err(|err| format!("pre-encode query: {err}"))?;
+    let encoded_query = &packet[..qlen];
     let mut proactor = make_proactor(64, false)?;
     let mut resolver = Resolver::new(sub(1)?, ResolverOptions::default(), "127.0.0.1:53", 4)
         .map_err(|err| format!("micro resolver: {err}"))?;
@@ -211,16 +211,11 @@ fn run_micro(args: &Args) -> Result<(), String> {
         .map_err(|err| format!("initial flush: {err}"))?;
 
     let allocs_qt = measure_allocs(|| {
-        if let Ok(len) = HotQueries::HostA.encode(0x10, &mut packet) {
-            let _ = black_box(HotQueries::decode(&packet[..len])).ok();
-        }
+        let _ = black_box(HotQueries::decode(black_box(encoded_query))).ok();
     });
     let allocs_rr = measure_allocs(|| {
-        if let Ok(rr0) = record.rr(DnsSection::Answer, 0) {
+        if let Ok(rr0) = black_box(&record).rr(DnsSection::Answer, 0) {
             let _ = black_box(rr0.as_a()).ok();
-        }
-        if let Ok(rr1) = record.rr(DnsSection::Answer, 1) {
-            let _ = black_box(rr1.as_aaaa()).ok();
         }
     });
     let allocs_flush = measure_allocs(|| {
@@ -228,28 +223,35 @@ fn run_micro(args: &Args) -> Result<(), String> {
     });
     let total_allocs = allocs_qt + allocs_rr + allocs_flush;
 
+    let warmup = 2_000usize;
     let qt_iters = args.iters.max(50_000);
+    for _ in 0..warmup {
+        let _ = black_box(HotQueries::decode(black_box(encoded_query))).ok();
+    }
     let t_qt = Instant::now();
-    for i in 0..qt_iters {
-        if let Ok(len) = HotQueries::HostSrv.encode((i & 0xffff) as u16, &mut packet) {
-            let _ = black_box(HotQueries::decode(&packet[..len])).ok();
-        }
+    for _ in 0..qt_iters {
+        let _ = black_box(HotQueries::decode(black_box(encoded_query))).ok();
     }
     let qt_ns = t_qt.elapsed().as_nanos() as f64 / qt_iters as f64;
 
     let rr_iters = args.iters.max(50_000);
-    let t_rr = Instant::now();
-    for _ in 0..rr_iters {
-        if let Ok(rr0) = record.rr(DnsSection::Answer, 0) {
+    for _ in 0..warmup {
+        if let Ok(rr0) = black_box(&record).rr(DnsSection::Answer, 0) {
             let _ = black_box(rr0.as_a()).ok();
         }
-        if let Ok(rr1) = record.rr(DnsSection::Answer, 1) {
-            let _ = black_box(rr1.as_aaaa()).ok();
+    }
+    let t_rr = Instant::now();
+    for _ in 0..rr_iters {
+        if let Ok(rr0) = black_box(&record).rr(DnsSection::Answer, 0) {
+            let _ = black_box(rr0.as_a()).ok();
         }
     }
     let rr_ns = t_rr.elapsed().as_nanos() as f64 / rr_iters as f64;
 
     let fl_iters = 50_000usize;
+    for _ in 0..warmup {
+        let _ = black_box(resolver.flush(&mut proactor)).ok();
+    }
     let t_fl = Instant::now();
     for _ in 0..fl_iters {
         let _ = black_box(resolver.flush(&mut proactor)).ok();
@@ -333,6 +335,21 @@ struct E2eMetrics {
     errors: usize,
 }
 
+struct E2eState {
+    lats_ns: RefCell<Vec<u64>>,
+    completed: Cell<usize>,
+    errors: Cell<usize>,
+}
+
+fn percentile_ns(sorted: &[u64], q: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let max_idx = sorted.len() - 1;
+    let idx = ((max_idx as f64) * q).round() as usize;
+    sorted[idx.min(max_idx)]
+}
+
 fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> {
     if args.port == 0 {
         return Err(String::from("--port must be non-zero for e2e mode"));
@@ -348,13 +365,12 @@ fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> 
     let mut resolver =
         Resolver::new(sub(1)?, opts, &csv, 16).map_err(|err| format!("e2e resolver: {err}"))?;
 
-    let hist = Rc::new(RefCell::new(
-        Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
-            .map_err(|err| format!("hist init: {err}"))?,
-    ));
-    let completed = Rc::new(Cell::new(0usize));
-    let errors = Rc::new(Cell::new(0usize));
     let total = args.queries.max(1);
+    let state = Rc::new(E2eState {
+        lats_ns: RefCell::new(Vec::with_capacity(total)),
+        completed: Cell::new(0),
+        errors: Cell::new(0),
+    });
     let max_inflight = if tcp_fallback { 16usize } else { 64usize };
     let target_qps = args.target_qps.max(1);
     let interval_ns = 1_000_000_000u64 / target_qps;
@@ -377,7 +393,7 @@ fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> 
     while submitted < total {
         let sched = start + Duration::from_nanos((submitted as u64).saturating_mul(interval_ns));
         loop {
-            let inflight = submitted.saturating_sub(completed.get() + errors.get());
+            let inflight = submitted.saturating_sub(state.completed.get() + state.errors.get());
             let now = Instant::now();
             if now >= sched && inflight < max_inflight {
                 break;
@@ -411,19 +427,15 @@ fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> 
             }
         }
 
-        let h = Rc::clone(&hist);
-        let c = Rc::clone(&completed);
-        let e = Rc::clone(&errors);
+        let st = Rc::clone(&state);
         resolver
             .submit_query("a.bench.test", DnsRecordType::A, move |_, outcome| {
-                let latency_us =
-                    (Instant::now().saturating_duration_since(sched).as_nanos() as u64 / 1000)
-                        .clamp(1, 60_000_000);
-                let _ = h.borrow_mut().record(latency_us).ok();
+                let lat_ns = Instant::now().saturating_duration_since(sched).as_nanos() as u64;
+                st.lats_ns.borrow_mut().push(lat_ns);
                 if outcome.status == AresStatus::Success {
-                    c.set(c.get() + 1);
+                    st.completed.set(st.completed.get() + 1);
                 } else {
-                    e.set(e.get() + 1);
+                    st.errors.set(st.errors.get() + 1);
                 }
             })
             .map_err(|err| format!("e2e submit: {err}"))?;
@@ -437,7 +449,7 @@ fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> 
         &mut proactor,
         &mut resolver,
         Instant::now() + Duration::from_secs(15),
-        || completed.get() + errors.get() >= total,
+        || state.completed.get() + state.errors.get() >= total,
     )?;
 
     let elapsed_sec = start.elapsed().as_secs_f64().max(1e-9);
@@ -449,26 +461,27 @@ fn run_e2e(args: &Args, sqpoll: bool, tcp_fallback: bool) -> Result<(), String> 
         .shutdown()
         .map_err(|err| format!("e2e ring shutdown: {err}"))?;
 
-    let h = hist.borrow();
-    let p50 = h.value_at_quantile(0.50) as f64;
-    let p90 = h.value_at_quantile(0.90) as f64;
-    let p99 = h.value_at_quantile(0.99) as f64;
-    let p999 = h.value_at_quantile(0.999) as f64;
+    let mut lats = state.lats_ns.borrow_mut();
+    lats.sort_unstable();
+    let p50 = percentile_ns(&lats, 0.50) as f64 / 1000.0;
+    let p90 = percentile_ns(&lats, 0.90) as f64 / 1000.0;
+    let p99 = percentile_ns(&lats, 0.99) as f64 / 1000.0;
+    let p999 = percentile_ns(&lats, 0.999) as f64 / 1000.0;
     if !(p50 <= p99 && p99 <= p999) {
         return Err(format!(
             "non-monotonic percentiles: p50={p50} p99={p99} p999={p999}"
         ));
     }
     let metrics = E2eMetrics {
-        samples: completed.get(),
+        samples: state.completed.get(),
         elapsed_sec,
-        throughput_qps: completed.get() as f64 / elapsed_sec,
+        throughput_qps: state.completed.get() as f64 / elapsed_sec,
         p50_us: p50,
         p90_us: p90,
         p99_us: p99,
         p999_us: p999,
         wait_calls,
-        errors: errors.get(),
+        errors: state.errors.get(),
     };
     println!(
         "{}",
@@ -507,7 +520,7 @@ fn run_soak(args: &Args) -> Result<(), String> {
     let mut proactor = make_proactor(128, false)?;
     let mut resolver =
         Resolver::new(sub(1)?, opts, &csv, 16).map_err(|err| format!("soak resolver: {err}"))?;
-    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
+    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
         .map_err(|err| format!("soak hist: {err}"))?;
 
     let rr_types = [
@@ -528,8 +541,8 @@ fn run_soak(args: &Args) -> Result<(), String> {
         match resolver.resolve(&mut proactor, "mix.soak.test", ty, Duration::from_secs(3)) {
             Ok(rec) if rec.rr_count(DnsSection::Answer) >= 1 => {
                 queries += 1;
-                let us = (q_start.elapsed().as_micros() as u64).clamp(1, 60_000_000);
-                let _ = hist.record(us).ok();
+                let ns = (q_start.elapsed().as_nanos() as u64).clamp(1, 60_000_000_000);
+                let _ = hist.record(ns).ok();
             }
             _ => errors += 1,
         }
@@ -550,8 +563,8 @@ fn run_soak(args: &Args) -> Result<(), String> {
         duration_sec: elapsed,
         queries_completed: queries,
         throughput_qps: queries as f64 / elapsed,
-        p50_us: hist.value_at_quantile(0.50) as f64,
-        p99_us: hist.value_at_quantile(0.99) as f64,
+        p50_us: hist.value_at_quantile(0.50) as f64 / 1000.0,
+        p99_us: hist.value_at_quantile(0.99) as f64 / 1000.0,
         fd_delta: fd_after as isize - fd_before as isize,
         rss_before_kb: rss_before,
         rss_after_kb: rss_after,

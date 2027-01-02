@@ -34,12 +34,24 @@ def test_chaos_runner_via_subprocess_mock(tmp_path, monkeypatch):
 
     emfile_val = 1
     stale_caught = 1
+    mutants_rejected = 2
 
     def fake_subproc(cmd, **_kw):
         if "--neg-fd-leak" in cmd:
             return _ok(json.dumps({"violation": "fd_or_timer_leak_detected", "caught": 1, "fd_delta": 1}))
         if "--neg-stale-cqe" in cmd:
-            return _ok(json.dumps({"violation": "stale_cqe_or_reentrant_drive_violation", "caught": stale_caught}))
+            return _ok(
+                json.dumps(
+                    {
+                        "violation": "stale_cqe_or_reentrant_drive_violation",
+                        "caught": stale_caught,
+                        "baseline_accepted": 1,
+                        "forged_cqe_rejected": 1,
+                        "reentrant_rejected": 1,
+                        "mutants_rejected": mutants_rejected,
+                    }
+                )
+            )
         mode = cmd[cmd.index("--mode") + 1]
         payload = {
             "ring-modes": {
@@ -84,8 +96,11 @@ def test_chaos_runner_via_subprocess_mock(tmp_path, monkeypatch):
     emfile_val = 0
     assert chaos_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "chaos_emfile_fail")]) == 1
 
-    # Failing negative control must fail reconciliation.
+    # Failing negative control (or partial mutant rejection) must fail reconciliation.
     emfile_val = 1
+    mutants_rejected = 1
+    assert chaos_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "chaos_mutant_fail")]) == 1
+    mutants_rejected = 2
     stale_caught = 0
     assert chaos_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "chaos_neg_fail")]) == 1
 
@@ -108,12 +123,18 @@ def test_fuzz_san_miri_oom_via_subprocess_mock(tmp_path, monkeypatch):
 
     recorded_cmds = []
     neg_caught = 1
+    miri_mutant_catches = True
+    asan_mutant_catches = True
 
     def fake_subproc(cmd, **kw):
         recorded_cmds.append((cmd, kw.get("env", {})))
         if "fuzz" in cmd and "run" in cmd:
             return _ok("stat::number_of_executed_units: 5000\n")
         if "miri" in cmd:
+            if any("miri_ub_mutant" in str(part) for part in cmd):
+                if miri_mutant_catches:
+                    return _ok("error: Undefined Behavior: trying to retag\n", returncode=101)
+                return _ok("test result: ok. 1 passed; 0 failed;\n", returncode=0)
             return _ok("test result: ok. 4 passed; 0 failed;\n")
         if cmd[0].endswith("oom_tsan_driver"):
             mode = cmd[cmd.index("--mode") + 1]
@@ -135,15 +156,31 @@ def test_fuzz_san_miri_oom_via_subprocess_mock(tmp_path, monkeypatch):
                     )
                 )
             if mode == "neg-corrupted-rr":
-                return _ok(json.dumps({"violation": "corrupted_rr_or_ub_detected", "caught": neg_caught}))
+                return _ok(
+                    json.dumps(
+                        {
+                            "violation": "corrupted_rr_or_ub_detected",
+                            "caught": neg_caught,
+                            "rejected_count": 5,
+                        }
+                    )
+                )
+            if mode == "neg-asan-mutant":
+                if asan_mutant_catches:
+                    return _ok("ERROR: AddressSanitizer: heap-buffer-overflow\n", returncode=1)
+                return _ok("survived\n", returncode=0)
         return _ok("")
 
+    fuzz_runner._BIN_CACHE.clear()
     monkeypatch.setattr(fuzz_runner.subprocess, "run", fake_subproc)
     out = tmp_path / "fuzz_ok"
     assert fuzz_runner.main(["--mode", "quick", "--out-dir", str(out)]) == 0
     rows = ledger.read_ledger(out / "results.jsonl")
     assert len(rows) == 10
-    assert sum(1 for r in rows if r["status"] == "NEG_CAUGHT") == 1
+    neg_row = next(r for r in rows if r["status"] == "NEG_CAUGHT")
+    assert neg_row["metrics"]["miri_ub_caught"] == 1
+    assert neg_row["metrics"]["asan_ub_caught"] == 1
+    assert (out / "miri_ub_mutant/Cargo.toml").is_file()
 
     # Verify fuzz commands pass writable work corpus first and read-only seed corpus second.
     fuzz_cmds = [cmd for cmd, _env in recorded_cmds if "fuzz" in cmd and "run" in cmd]
@@ -157,11 +194,21 @@ def test_fuzz_san_miri_oom_via_subprocess_mock(tmp_path, monkeypatch):
     # Verify ASan and TSan builds instrument C code via CFLAGS and TSan uses a staged manifest.
     asan_builds = [(cmd, env) for cmd, env in recorded_cmds if "build" in cmd and "-Zsanitizer=address" in env.get("RUSTFLAGS", "")]
     tsan_builds = [(cmd, env) for cmd, env in recorded_cmds if "build" in cmd and "-Zsanitizer=thread" in env.get("RUSTFLAGS", "")]
-    assert len(asan_builds) == 1 and "-fsanitize=address" in asan_builds[0][1]["CFLAGS"]
+    assert len(asan_builds) >= 1 and "-fsanitize=address" in asan_builds[0][1]["CFLAGS"]
     assert len(tsan_builds) == 1 and "-fsanitize=thread" in tsan_builds[0][1]["CFLAGS"]
     assert str(out / "tsan_stage/Cargo.toml") in tsan_builds[0][0]
     assert "--offline" in tsan_builds[0][0]
 
-    # Negative control failing must fail suite.
+    # If Miri UB mutant is not caught, negative control must fail suite.
+    miri_mutant_catches = False
+    assert fuzz_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "fuzz_miri_neg_fail")]) == 1
+
+    # If ASan UB mutant is not caught, negative control must fail suite.
+    miri_mutant_catches = True
+    asan_mutant_catches = False
+    assert fuzz_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "fuzz_asan_neg_fail")]) == 1
+
+    # Codec negative control failing must fail suite.
+    asan_mutant_catches = True
     neg_caught = 0
     assert fuzz_runner.main(["--mode", "quick", "--out-dir", str(tmp_path / "fuzz_neg_fail")]) == 1
